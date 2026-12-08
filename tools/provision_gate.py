@@ -10,6 +10,11 @@ from pathlib import Path
 import secrets
 from urllib.parse import urlparse
 
+if __package__:
+    from .configure_uart_env import write_env
+else:
+    from configure_uart_env import write_env
+
 
 def mac_address(value):
     try:
@@ -44,7 +49,7 @@ def basic_hash(user, password):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, required=True, help="New private directory outside the repository")
-    parser.add_argument("--hub-ap", type=mac_address, required=True)
+    parser.add_argument("--hub-ap", type=mac_address, help="Hub AP MAC for wireless camera provisioning")
     parser.add_argument("--face-sta", type=mac_address)
     parser.add_argument("--wired", action="store_true", help="Use the USB-UART camera and laptop bridge")
     parser.add_argument("--plate-sta", type=mac_address)
@@ -72,13 +77,11 @@ def main():
     def ota(name):
         return {"otaurl": f"{args.ota_base.rstrip('/')}/{name}.bin", "otaca": ota_ca} if ota_ca else {}
 
-    if args.wired and (args.face_sta or args.plate_sta) or not args.wired and not args.face_sta:
-        parser.error("Choose --wired or supply wireless camera MAC addresses.")
-    addresses = [args.hub_ap, args.gateway_sta]
-    if args.face_sta:
-        addresses.append(args.face_sta)
-    if args.plate_sta:
-        addresses.append(args.plate_sta)
+    if args.wired and (args.face_sta or args.plate_sta):
+        parser.error("Do not supply camera Wi-Fi MACs with --wired.")
+    if not args.wired and not (args.hub_ap and args.face_sta):
+        parser.error("Wireless cameras require both --hub-ap and --face-sta.")
+    addresses = [address for address in (args.hub_ap, args.gateway_sta, args.face_sta, args.plate_sta) if address]
     if len(set(addresses)) != len(addresses):
         parser.error("Use a distinct MAC address for each device.")
     if args.out.resolve().is_relative_to(Path(__file__).resolve().parents[1]):
@@ -132,9 +135,7 @@ def main():
     }
     if args.wired:
         credentials["SMARTHOME_UART_CAMERA_KEY"] = uart_frame_key.hex()
-        with (args.out / ".env").open("x", encoding="ascii") as file:
-            for name in ("SMARTHOME_GATEWAY_KEY", "SMARTHOME_BRIDGE_KEY", "SMARTHOME_UART_CAMERA_KEY"):
-                file.write(f"{name}={credentials[name]}\n")
+        write_env(args.out / ".env", credentials)
     with (args.out / "credentials.json").open("x", encoding="ascii") as file:
         json.dump(credentials, file, indent=2)
     print("Provisioning inputs generated in the selected private directory.")
