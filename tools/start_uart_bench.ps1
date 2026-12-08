@@ -20,7 +20,21 @@ $laptopAddress = '192.168.4.2'
 $ssid = 'SmartHome-Net'
 $keyNames = 'SMARTHOME_GATEWAY_KEY', 'SMARTHOME_BRIDGE_KEY', 'SMARTHOME_UART_CAMERA_KEY'
 $pythonExe = (Get-Command $Python -CommandType Application).Source
-$caddyExe = (Get-Command $Caddy -CommandType Application).Source
+$caddyExe = (Get-Command $Caddy -CommandType Application -ErrorAction SilentlyContinue).Source
+if (-not $caddyExe -and $Caddy -eq 'caddy') {
+    foreach ($candidate in @(
+        (Join-Path $env:LOCALAPPDATA 'Microsoft\WinGet\Links\caddy.exe'),
+        (Join-Path $env:ProgramFiles 'WinGet\Links\caddy.exe')
+    )) {
+        if (Test-Path -LiteralPath $candidate -PathType Leaf) {
+            $caddyExe = $candidate
+            break
+        }
+    }
+}
+if (-not $caddyExe) {
+    throw "Caddy was not found. Run 'winget install --id CaddyServer.Caddy --exact', then open a fresh PowerShell window. If Caddy is already installed, pass -Caddy with its full executable path."
+}
 
 function Invoke-Checked {
     param([string]$Program, [string[]]$Arguments, [string]$Failure)

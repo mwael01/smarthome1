@@ -24,7 +24,7 @@ The launcher creates the ignored `.env` if needed, installs and connects the Wi-
 
 Use spare boards with the actuators disconnected. These steps install standard bench firmware and replace both boards’ NVS settings. Preserve any provisioned boards and their original configuration.
 
-1. Install Caddy and check that `caddy version` runs. On the laptop, open PowerShell in this repository. Update it and install the Python tools.
+1. Install Caddy with `winget install --id CaddyServer.Caddy --exact`. Open a fresh PowerShell window and check that `caddy version` runs. If using a downloaded executable, pass `-Caddy 'C:\path\to\caddy.exe'` to the launcher. Open the repository, update it, and install the Python tools. [WinGet install documentation](https://learn.microsoft.com/en-us/windows/package-manager/winget/install)
 
 ```powershell
 git pull --ff-only
