@@ -132,6 +132,9 @@ def main():
     }
     if args.wired:
         credentials["SMARTHOME_UART_CAMERA_KEY"] = uart_frame_key.hex()
+        with (args.out / ".env").open("x", encoding="ascii") as file:
+            for name in ("SMARTHOME_GATEWAY_KEY", "SMARTHOME_BRIDGE_KEY", "SMARTHOME_UART_CAMERA_KEY"):
+                file.write(f"{name}={credentials[name]}\n")
     with (args.out / "credentials.json").open("x", encoding="ascii") as file:
         json.dump(credentials, file, indent=2)
     print("Provisioning inputs generated in the selected private directory.")

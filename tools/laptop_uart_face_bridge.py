@@ -726,13 +726,33 @@ class LaptopFaceBridge:
                 cv2.destroyAllWindows()
             print("\n[LAPTOP-AI] Bridge stopped cleanly.")
 
+def load_bridge_settings(path: Path):
+    names = ("SMARTHOME_BRIDGE_KEY", "SMARTHOME_UART_CAMERA_KEY", "SMARTHOME_GATEWAY_CA", "SMARTHOME_FACES_DIR")
+    settings = {}
+    if path.is_file():
+        for line in path.read_text(encoding="utf-8-sig").splitlines():
+            name, separator, value = line.partition("=")
+            name = name.strip()
+            if separator and name in names:
+                value = value.strip()
+                if len(value) >= 2 and value[0] in ('"', "'") and value[-1] == value[0]:
+                    value = value[1:-1]
+                settings[name] = value
+    settings.update({name: os.environ[name] for name in names if name in os.environ})
+    return settings
+
+
 def main():
     parser = argparse.ArgumentParser(description="High-Speed Laptop Face Recognition Bridge for ESP32-CAM")
+    try:
+        settings = load_bridge_settings(Path(__file__).resolve().parents[1] / ".env")
+    except (OSError, UnicodeError):
+        parser.error("Could not read the repository's private .env file.")
     data_home = Path(os.environ.get("LOCALAPPDATA") or Path.home() / ".local" / "share")
     parser.add_argument("--uart-port", required=True, help="CH340 port, such as COM5 or /dev/ttyUSB0")
     parser.add_argument("--baud", type=int, default=UART_BAUD, help="Camera UART baud rate")
     parser.add_argument("--hub", default="https://smart-home.home.arpa", help="HTTPS gateway origin")
-    parser.add_argument("--ca", default=os.environ.get("SMARTHOME_GATEWAY_CA"),
+    parser.add_argument("--ca", default=settings.get("SMARTHOME_GATEWAY_CA"),
                         help="Gateway CA in PEM format (default: system trust store)")
     parser.add_argument("--preview-port", type=int, default=DEFAULT_PREVIEW_PORT,
                         help=f"Fixed dashboard preview port (default: {DEFAULT_PREVIEW_PORT})")
@@ -740,7 +760,7 @@ def main():
     parser.add_argument("--jpeg-quality", type=int, default=16,
                         help="Set JPEG compression. Higher numbers send smaller frames")
     parser.add_argument("--faces-dir",
-                        default=os.environ.get("SMARTHOME_FACES_DIR") or str(data_home / "SmartHome" / "faces"),
+                        default=settings.get("SMARTHOME_FACES_DIR") or str(data_home / "SmartHome" / "faces"),
                         help="Private enrollment directory (default: SmartHome/faces in user application data)")
     parser.add_argument("--thresh", type=float, default=DEFAULT_TOLERANCE,
                         help=f"Euclidean face distance threshold (default: {DEFAULT_TOLERANCE}, lower=stricter)")
@@ -757,12 +777,12 @@ def main():
     if args.baud <= 0:
         parser.error("--baud must be positive")
     try:
-        frame_key = bytes.fromhex(os.environ.get("SMARTHOME_UART_CAMERA_KEY", ""))
+        frame_key = bytes.fromhex(settings.get("SMARTHOME_UART_CAMERA_KEY", ""))
         if len(frame_key) != 32:
             raise ValueError("Configure the 32-byte UART camera frame key.")
         client = SerialCamera(args.uart_port, args.baud, args.resolution, args.jpeg_quality,
                               args.light, frame_key=frame_key)
-        hub = SecureLaptopHubClient(args.hub, os.environ.get("SMARTHOME_BRIDGE_KEY", ""), args.ca, args.preview_port)
+        hub = SecureLaptopHubClient(args.hub, settings.get("SMARTHOME_BRIDGE_KEY", ""), args.ca, args.preview_port)
     except (OSError, ValueError) as exc:
         parser.error(str(exc))
     engine = None
