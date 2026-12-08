@@ -1,5 +1,7 @@
 # Smart Home Gate Security Deployment and Verification
 
+For the active wired camera setup, use the [UART deployment guide](UART_DEPLOYMENT.md) for camera provisioning and the HTTPS gateway. The Wi-Fi camera procedures below describe the retained legacy firmware and release tooling.
+
 ## Guest passes
 
 Open `https://smart-home.home.arpa` as `operator` and use **Guest Passes**. Choose a validity window and one entry or repeat entry. The dashboard proposes five minutes and one entry. A one-entry pass is consumed before the hub actuates the door. The door uses its usual hold time.
@@ -22,7 +24,7 @@ Flash the hub and cameras as a matched set. The current ESP-NOW protocol confirm
 
 The standard PlatformIO environments use Espressif’s prebuilt Arduino SDK for bench compilation. They cannot enable release eFuses or SDK security options. Production needs an ESP-IDF build with the compatible Arduino core and Secure Boot, flash encryption, encrypted NVS, signed-on-update verification, and rollback enabled. Confirm the chip revision supports the selected Secure Boot scheme and apply its UART/JTAG restrictions after validating recovery on spare hardware. Keep signing keys offline and independent of gate and network keys.
 
-The 4 MB on-device face build has one app slot. The face image is approximately 2.9 MB and requires the separate `cam_face_ota_8mb` layout and a verified 8 MB device for two OTA slots. That layout relocates the face database. The hub, bridge camera, and plate builds have two slots in the 4 MB layout. Test protected face enrollment, deletion, and reload on the exact build. Camera 1 writes the existing ESP-DL format in 16-byte multiples and reports flash write failures. Back up the face database before updates. An interruption during enrollment or deletion can require restoring the database or enrolling faces again.
+The 4 MB on-device face build has one app slot. The face image is approximately 2.9 MB and requires the separate `partitions_cam_face_ota_8mb.csv` layout and a verified 8 MB device for two OTA slots. That layout relocates the face database. The hub, bridge camera, and plate builds have two slots in the 4 MB layout. Test protected face enrollment, deletion, and reload on the exact build. Camera 1 writes the existing ESP-DL format in 16-byte multiples and reports flash write failures. Back up the face database before updates. An interruption during enrollment or deletion can require restoring the database or enrolling faces again.
 
 Use Python 3.11 and PlatformIO Core to generate and compile one Secure Boot V2 project per device role. The generator selects ESP-IDF 4.4.7 with Arduino 2.0.17 through PlatformIO Espressif32 6.9.0. Start with a new directory for each build. For example, for the hub:
 
