@@ -61,6 +61,20 @@ Choose retention periods, clear enrollment permissions, and document consent and
 
 ## Evaluation
 
+Start the hardware check with one spare device connected at a time and the actuators disconnected. Enter ROM download mode and run the following read-only checks with the PlatformIO esptool and its Python environment. Replace `PORT` with that device's serial port. If `espefuse.py` cannot import `reedsolo`, run `python -m pip install reedsolo==1.5.4` in that environment.
+
+```text
+python esptool.py --chip esp32 --port PORT chip_id
+python esptool.py --chip esp32 --port PORT flash_id
+python espefuse.py --chip esp32 --port PORT summary
+```
+
+Record the role, chip revision, detected flash capacity, and current Secure Boot, flash encryption, and debug eFuse state in the private bench notes. For these signed profiles, verify revision 3.0 or later, the flash capacity in `flash-layout.json`, and camera PSRAM during a bench boot. Use a confirmed spare for the first secure boot. UART download readback is unavailable after the release image disables it, so capture the baseline before that boot and retain the first-boot serial console output.
+
+Use the addresses in the release manifest. When using esptool to place signed images, pass `--flash_mode keep --flash_size keep --flash_freq keep` so it preserves the signed bootloader header. Check the detected flash capacity separately with `flash_id` before using the manifest.
+
+Run the first QR and face decisions with the gate actuator disconnected and record the expected output transitions. After checking independent egress, travel limits, and power-loss behavior, repeat with the actuator connected. For OTA, stage a signed update on the spare, boot it without confirming, and reset to verify the previous version returns. Repeat the update, confirm it through the operator route, and verify that it survives another reset.
+
 | Control | Verification | Release criterion |
 |---|---|---|
 | QR authorization | Host policy checks, then phone scans on the installed camera | Expiry, single and repeat entry, edits on the same QR, reactivation, revocation, and failure cases match policy |
