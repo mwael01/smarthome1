@@ -86,7 +86,12 @@ def main():
         parser.error("Use a distinct MAC address for each device.")
     if args.out.resolve().is_relative_to(Path(__file__).resolve().parents[1]):
         parser.error("Store provisioning credentials outside the repository.")
-    args.out.mkdir(mode=0o700)
+    try:
+        args.out.mkdir(mode=0o700, parents=True)
+    except FileExistsError:
+        parser.error("Choose a new provisioning directory. The supplied path already exists.")
+    except OSError as error:
+        parser.error(f"Could not create the provisioning directory: {error}")
 
     wifi = secrets.token_urlsafe(27)
     gateway = secrets.token_hex(32)
