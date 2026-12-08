@@ -3,7 +3,7 @@
 import json
 import ssl
 import urllib.request
-from typing import List, Optional
+from typing import Dict, List, Optional
 
 
 class EspCamStreamClient:

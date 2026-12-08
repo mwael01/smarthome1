@@ -25,6 +25,16 @@ import threading
 import time
 from typing import Dict, List, Optional, Tuple
 
+# Older UART commands used this filename before the wired bridge moved.
+if __name__ == "__main__" and any(
+        arg == "--uart-port" or arg.startswith("--uart-port=") for arg in sys.argv[1:]):
+    if __package__:
+        from .laptop_uart_face_bridge import main as uart_main
+    else:
+        from laptop_uart_face_bridge import main as uart_main
+    uart_main()
+    raise SystemExit
+
 import cv2
 import dlib
 import face_recognition
