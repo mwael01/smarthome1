@@ -728,17 +728,20 @@ class LaptopFaceBridge:
 
 def main():
     parser = argparse.ArgumentParser(description="High-Speed Laptop Face Recognition Bridge for ESP32-CAM")
+    data_home = Path(os.environ.get("LOCALAPPDATA") or Path.home() / ".local" / "share")
     parser.add_argument("--uart-port", required=True, help="CH340 port, such as COM5 or /dev/ttyUSB0")
     parser.add_argument("--baud", type=int, default=UART_BAUD, help="Camera UART baud rate")
     parser.add_argument("--hub", default="https://smart-home.home.arpa", help="HTTPS gateway origin")
-    parser.add_argument("--ca", required=True, help="Gateway CA certificate in PEM format")
+    parser.add_argument("--ca", default=os.environ.get("SMARTHOME_GATEWAY_CA"),
+                        help="Gateway CA in PEM format (default: system trust store)")
     parser.add_argument("--preview-port", type=int, default=DEFAULT_PREVIEW_PORT,
                         help=f"Fixed dashboard preview port (default: {DEFAULT_PREVIEW_PORT})")
     parser.add_argument("--resolution", choices=RESOLUTIONS, default="qvga", help="Set the camera resolution before streaming")
     parser.add_argument("--jpeg-quality", type=int, default=16,
                         help="Set JPEG compression. Higher numbers send smaller frames")
-    parser.add_argument("--faces-dir", required=True,
-                        help="Directory containing <Name>.jpg photos of authorized persons")
+    parser.add_argument("--faces-dir",
+                        default=os.environ.get("SMARTHOME_FACES_DIR") or str(data_home / "SmartHome" / "faces"),
+                        help="Private enrollment directory (default: SmartHome/faces in user application data)")
     parser.add_argument("--thresh", type=float, default=DEFAULT_TOLERANCE,
                         help=f"Euclidean face distance threshold (default: {DEFAULT_TOLERANCE}, lower=stricter)")
     parser.add_argument("--no-gui", action="store_true", help="Run in headless background mode without OpenCV window")

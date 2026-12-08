@@ -3,14 +3,19 @@
 import hashlib
 import hmac
 import io
+import os
+from pathlib import Path
+import sys
+import tempfile
 import time
 import unittest
 import zlib
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import cv2
 
 from tools.laptop_hub import SecureLaptopHubClient
+from tools import laptop_uart_face_bridge
 from tools.laptop_uart_face_bridge import FastFaceEngine
 from tools.serial_camera import HEADER, MAGIC, FrameParser
 
@@ -21,6 +26,20 @@ class WiredSecurityTests(unittest.TestCase):
         self.hub = SecureLaptopHubClient('https://smart-home.home.arpa', self.key.hex(), None, 8080)
         self.hub._opener = Mock()
         self.token = 'SG1:' + '12' * 32
+
+    def test_short_uart_command_uses_system_trust_and_private_faces_directory(self):
+        argv = ['laptop_face_bridge.py', '--uart-port', 'COM8', '--resolution', 'qvga']
+        with tempfile.TemporaryDirectory() as app_data, patch.object(sys, 'argv', argv), \
+                patch.dict(os.environ, {'LOCALAPPDATA': app_data, 'SMARTHOME_UART_CAMERA_KEY': self.key.hex(),
+                                        'SMARTHOME_BRIDGE_KEY': self.key.hex()}, clear=True), \
+                patch.object(laptop_uart_face_bridge, 'SecureLaptopHubClient') as hub, \
+                patch.object(laptop_uart_face_bridge, 'FaceWorker') as worker, \
+                patch.object(laptop_uart_face_bridge, 'LaptopFaceBridge') as bridge:
+            laptop_uart_face_bridge.main()
+            self.assertIsNone(hub.call_args.args[2])
+            self.assertEqual(Path(worker.call_args.args[0]), Path(app_data) / 'SmartHome' / 'faces')
+            self.assertEqual(bridge.call_args.args[0].port, 'COM8')
+            bridge.return_value.run.assert_called_once_with()
 
     def test_guest_proof_is_bound_to_hub_challenge_and_token(self):
         nonce = '42' * 16
