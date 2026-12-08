@@ -18,7 +18,7 @@ import cv2
 import numpy as np
 
 from tools.camera_stream import iter_jpegs
-from tools.laptop_face_bridge import (
+from tools.laptop_uart_face_bridge import (
     DEFAULT_TOLERANCE,
     FastFaceEngine,
     LaptopFaceBridge,
@@ -35,7 +35,7 @@ class TestUartBridge(unittest.TestCase):
         bridge = LaptopFaceBridge(client, engine=None, hub=None)
         frame = np.zeros((240, 320, 3), dtype=np.uint8)
 
-        with patch("tools.laptop_face_bridge.cv2.putText", wraps=cv2.putText) as draw_text:
+        with patch("tools.laptop_uart_face_bridge.cv2.putText", wraps=cv2.putText) as draw_text:
             waiting = bridge.draw_hud(None, {}, 0.0)
             live = bridge.draw_hud(frame, {}, 30.0, (640, 480), rx_fps=32.0, ai_fps=7.0)
 
@@ -263,9 +263,9 @@ class TestUartBridge(unittest.TestCase):
                 cv2.imwrite(os.path.join(tmpdir, fname), np.zeros((40, 40, 3), dtype=np.uint8))
 
             fake_encodings = {
-                "khaled-naser-1.jpeg": np.array([0.0, 0.0]),
-                "khaled-naser-2.jpeg": np.array([0.1, 0.0]),
-                "khaled-niazy-1.jpeg": np.array([1.0, 0.0]),
+                "khaled-naser-1.jpeg": np.pad(np.array([0.0, 0.0]), (0, 126)),
+                "khaled-naser-2.jpeg": np.pad(np.array([0.1, 0.0]), (0, 126)),
+                "khaled-niazy-1.jpeg": np.pad(np.array([1.0, 0.0]), (0, 126)),
             }
             calls = []
 
@@ -286,9 +286,9 @@ class TestUartBridge(unittest.TestCase):
                     if isinstance(img, str):
                         return [fake_encodings[img]]
                     if len(known_face_locations) == 1:
-                        return [np.array([0.05, 0.0])]
+                        return [np.pad(np.array([0.05, 0.0]), (0, 126))]
                     # First face is unknown/far, second face matches khaled-naser clearly.
-                    return [np.array([5.0, 0.0]), np.array([0.05, 0.0])]
+                    return [np.pad(np.array([5.0, 0.0]), (0, 126)), np.pad(np.array([0.05, 0.0]), (0, 126))]
 
                 @staticmethod
                 def face_distance(refs, encoding):
@@ -308,9 +308,10 @@ class TestUartBridge(unittest.TestCase):
             self.assertEqual(verdict["faces"][0]["result"], "unknown")
             self.assertEqual(verdict["faces"][1]["result"], "recognized")
 
-            # Incremental enrollment saves khaled-naser-3.jpg without overwriting existing photos.
+            # Incremental enrollment saves khaled-naser-3.npy without overwriting existing photos.
             self.assertTrue(engine.enroll(frame, [10, 10, 90, 90], "Khaled Naser"))
-            self.assertTrue(os.path.isfile(os.path.join(tmpdir, "khaled-naser-3.jpg")))
+            self.assertTrue(os.path.isfile(os.path.join(tmpdir, "khaled-naser-3.npy")))
+            engine.load_known_faces()
             self.assertEqual(len(engine.known["khaled-naser"]), 3)
 
 

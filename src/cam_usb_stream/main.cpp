@@ -5,6 +5,7 @@
 #include <esp_rom_crc.h>
 
 #include "cam_hw.h"
+#include "gate_crypto.h"
 
 #if !defined(CAMERA_USB_UART)
 #include <USB.h>
@@ -60,6 +61,10 @@ USBCDC cameraPort;
 #endif
 
 uint8_t *packet = nullptr;
+uint8_t frameKey[32];
+uint8_t frameNonce[16];
+bool frameKeyReady;
+bool frameChallengeReady;
 const Preset *activePreset = &kPresets[1];
 int activeQuality = kDefaultQuality;
 uint8_t framesToDiscard = 0;
@@ -133,6 +138,15 @@ bool sendPacket(size_t size) {
 }
 
 void applyCommand(const char *command) {
+  if (frameKeyReady && strncmp(command, "AUTH ", 5) == 0) {
+    uint8_t nonce[sizeof(frameNonce)];
+    if (GateCrypto::unhex(command + 5, nonce, sizeof(nonce))) {
+      memcpy(frameNonce, nonce, sizeof(nonce));
+      frameChallengeReady = true;
+    }
+    return;
+  }
+
   if (strcmp(command, "STOP") == 0) {
     stopStreaming();
     return;
@@ -190,7 +204,7 @@ void applyCommand(const char *command) {
 }
 
 void readCommands() {
-  static char command[32];
+  static char command[48];
   static size_t length = 0;
   static bool overflow = false;
   for (int count = 0; count < 64 && cameraPort.available(); ++count) {
@@ -214,6 +228,12 @@ void readCommands() {
 }  // namespace
 
 void setup() {
+  Preferences prefs;
+  if (prefs.begin("gate-sec", true)) {
+    frameKeyReady = GateCrypto::readKey(prefs, "uartframe", frameKey, sizeof(frameKey));
+    prefs.end();
+  }
+
 #if defined(CAMERA_USB_UART)
   cameraPort.setTxBufferSize(4096);
   cameraPort.begin(CAMERA_USB_UART_BAUD);
@@ -232,7 +252,7 @@ void setup() {
   if (!camHwInitCamera(activePreset->size, activeQuality)) {
     return;
   }
-  packet = static_cast<uint8_t *>(ps_malloc(sizeof(FrameHeader) + kMaxJpegSize));
+  packet = static_cast<uint8_t *>(ps_malloc(sizeof(FrameHeader) + kMaxJpegSize + 32));
   if (!packet) {
     Serial.println("[SERIAL CAM] Could not allocate a frame buffer");
   }
@@ -252,7 +272,7 @@ void loop() {
   if (activeWhite > 0 && millis() - lightCommandAtMs >= kLightTimeoutMs) {
     setWhite(-1, 0);
   }
-  if (!streaming) {
+  if (!streaming || (frameKeyReady && !frameChallengeReady)) {
     delay(5);
     return;
   }
@@ -293,7 +313,21 @@ void loop() {
       esp_rom_crc32_le(0, reinterpret_cast<const uint8_t *>(&header), offsetof(FrameHeader, crc));
   header.crc = esp_rom_crc32_le(headerCrc, jpeg, size);
   memcpy(packet, &header, sizeof(header));
-  if (!sendPacket(sizeof(header) + size)) {
+  size_t packetSize = sizeof(header) + size;
+  if (frameKeyReady) {
+    mbedtls_md_context_t ctx;
+    mbedtls_md_init(&ctx);
+    const auto *sha256 = mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
+    const bool signedFrame = sha256 && mbedtls_md_setup(&ctx, sha256, 1) == 0 &&
+        mbedtls_md_hmac_starts(&ctx, frameKey, sizeof(frameKey)) == 0 &&
+        mbedtls_md_hmac_update(&ctx, frameNonce, sizeof(frameNonce)) == 0 &&
+        mbedtls_md_hmac_update(&ctx, packet, packetSize) == 0 &&
+        mbedtls_md_hmac_finish(&ctx, packet + packetSize) == 0;
+    mbedtls_md_free(&ctx);
+    if (!signedFrame) return;
+    packetSize += 32;
+  }
+  if (!sendPacket(packetSize)) {
     // The receiver retries START after a gap and resynchronizes on the next packet.
     stopStreaming();
   }

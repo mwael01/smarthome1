@@ -1,49 +1,67 @@
-# Smart Home Automation, Vision & Safety System (ESP32 Hub + ESP32-S3 Stream Camera)
+# Smart Home Automation, Vision & Safety System (ESP32 + 2× HW-297 ESP32-CAM)
 
-A PlatformIO smart home system with an **ESP32 Hub**, an **ESP32-S3 camera**, and a laptop. The camera sends JPEG frames to the laptop through the CH340 programmer. The laptop runs face recognition, serves the browser preview, and sends access events to the hub over Wi-Fi.
+A multi-node ESP32 smart home safety and biometric/vehicle access-control system built with **PlatformIO**. It combines a **Main ESP32 Hub** (`esp32dev`) with **two `HW-297` (AI-Thinker ESP32-CAM) camera nodes** communicating wirelessly over a built-in Wi-Fi SoftAP + **ESP-NOW** link. The secure dashboard requires a local HTTPS gateway.
 
 ---
 
 ## System Architecture
 
 1. **Main Hub (`[env:esp32dev]`, [`src/main.cpp`](src/main.cpp))**
-   - **Safety Sensors** include digital Flame IR (`DO` → `GPIO34`), analog Smoke/Gas MQ-2 (`AO` → `GPIO35`), PIR Motion (`GPIO27`), and HC-SR04 Ultrasonic (`TRIG=GPIO32`, `ECHO=GPIO33`, `<= 25.0 cm`) with a sweeping **siren buzzer (`GPIO25`)**.
+   - **Safety Sensors**: Digital Flame IR (`DO` → `GPIO34`), Analog Smoke/Gas MQ-2 (`AO` → `GPIO35`, 2,500 mV default), PIR Motion (`GPIO27`), and HC-SR04 Ultrasonic (`TRIG=GPIO32`, `ECHO=GPIO33`, `<= 25.0 cm`) → sweeping **Siren Buzzer (`GPIO25`)**.
    - **Per-Sensor Alarm Bypass / Ignore**: Dedicated 1-click toggles and NVS settings allow bypassing/muting the siren trigger for individual sensors (e.g. ignore MQ-2 or Flame sensor alarm) while keeping real-time visual telemetry active and other alarms fully armed.
    - **PIR Scheduled Night Guard**: Restricts the loud siren activation on motion to the overnight window between **Midnight (00:00) and 7:00 AM (07:00)**; movement during the day displays in the UI but remains silent.
    - **Smart Lighting Controller (`GPIO21`)**: 3.3V digital output driving a relay module or MOSFET circuit with dashboard controls, automated event logging, and voice feedback.
    - **HW-104 Spoken Voice Speaker (`GPIO4`)**: PAM8403 2×3W Class-D audio amplifier driven via 312.5 kHz LEDC PWM carrier (4× oversampled) with non-blocking FreeRTOS streaming, providing **100% offline natural human spoken sentences** for completed actions (*"Light turned on/off"*, *"Door unlocked/locked"*, *"Car gate opened/closed"*, *"Access granted, welcome home"*, *"Access denied"*, *"Warning: smoke/flame detected"*, and *"Command confirmed"*), with an NVS toggle between natural speech and musical chimes.
    - **INMP441 I2S Digital Microphone (`GPIO17`, `GPIO16`, `GPIO23`)**: Hardware I2S Master RX sampling at 16 kHz, real-time RMS audio level meter, Voice Activity Detection (VAD), and extensible voice command dispatcher.
    - **MFRC522 RFID Card Access**: Hardware SPI reader (`SS=GPIO5`, `RST=GPIO22`, `SCK=GPIO14`, `MOSI=GPIO13`, `MISO=GPIO12`) opening the dual car gate on authorized UID `52411902`.
-   - **Car Gate Servos (`GPIO18`, `GPIO19`)** travel to 160° on an authorized RFID scan and hold for 8 seconds by default once both reach their commanded open angle.
-   - **Face Door Servo (`GPIO26`)** travels to 160° on recognition and holds for 3 seconds by default once it reaches its commanded open angle.
-   - **Intruder Siren Pulse** starts a 4-second alarm by default when the laptop confirms an unknown face or the hub receives an unauthorized RFID scan.
-   - **Wireless Hub & Web Admin Panel** serves `http://192.168.4.1` on **`SmartHome-Net`** (password `smarthome123`) and optionally on your home Wi-Fi.
+   - **Car Gate Servos (`GPIO18`, `GPIO19`)**: `0° ↔ 160°` smooth non-blocking PWM ramp, opened (`5 seconds`) when an authorized RFID card is presented.
+   - **3rd Face Door Servo (`GPIO26`)**: `0° ↔ 160°` smooth non-blocking PWM ramp, opened for its configured hold time by a valid face check, guest QR pass, or authorized operator.
+   - **Intruder Siren Pulse**: Triggers a **`4-second`** siren burst (`GPIO25` + `GPIO4`) whenever Camera 1 reports an unrecognized face or an unauthorized RFID card is scanned.
+   - **Wireless Hub & Web Admin Panel**: Hosts Wi-Fi SoftAP **`SmartHome-Net`** (private provisioned password, default channel `1`, device-side IP `192.168.4.1`) + optional Home Wi-Fi STA uplink, ESP-NOW receiver, and a **Full Web Admin Dashboard**:
      - **Live System Clock & Time Sync**: Displays live clock (default boot time: 12:00 PM), 1-click Browser Time Sync, and manual time setter.
      - **Smart Lighting Switch**: Interactive ON/OFF/Toggle dashboard buttons with live state feedback on `GPIO21`.
      - **Voice Assistant & VU Meter**: Real-time microphone VU level bar, speech activity indicator badge, speaker status, and instant voice verification test triggers.
-     - **Live Camera Stream** loads the laptop's video directly in the browser.
-     - **Sensors & Telemetry** displays flame, MQ-2 analog voltage, PIR motion, and ultrasonic distance.
+     - **Live Camera Streams**: Authorized Camera 1 snapshots in the hub dashboard, with MJPEG in the camera HTTPS dashboard.
+     - **Sensors & Telemetry**: Dynamic visual gauges and alert badges for Flame (`AO`), Smoke (`MQ-2`), Motion (`PIR`), and Ultrasonic (`HC-SR04`).
      - **Manual Overrides**: Quick-action controls for Car Gate (open/close), Face Door (unlock/lock), Smart Light (toggle), and Siren Alarm (mute/test).
      - **NVS Settings & Event Log**: Save custom thresholds, PIR schedule hours, timers, and Home Wi-Fi credentials to Flash, and view the live rolling system event log.
 
-2. **Face Camera** (`[env:cam_face_stream_s3_standalone_uart]`, `src/cam_usb_stream/main.cpp`) captures sensor JPEGs into PSRAM and sends them to the laptop over the CH340 connection.
-3. **Laptop Face Bridge** reads UART once, serves the newest JPEG to the dashboard, runs recognition, and sends verdicts to the main hub. The dashboard, RFID, manual controls, and sensors remain available when the laptop or camera goes offline.
+2. **Camera 1 — On-Device Face Recognition (`[env:cam_face]`, [`src/cam_face/main.cpp`](src/cam_face/main.cpp))**
+   - Runs Espressif ESP-DL **2-stage face detection (`HumanFaceDetectMSR01` + `HumanFaceDetectMNP01`)** + **MobileFaceNet (`FaceRecognition112V1S8`)** 100% locally on the `HW-297` (`240×240` RGB565 in PSRAM).
+   - Stores enrolled face embeddings and person names in a dedicated Flash partition (`fr` in [`partitions_cam_face.csv`](partitions_cam_face.csv)) across reboots, plus threshold/settings in NVS Flash.
+   - **Real-Time MJPEG Live Video Stream**: Dedicated FreeRTOS streaming server on **Port 81** (`/stream`) with zero polling, live FPS counter, latency HUD, and face reticle overlay. Automatic fallback to high-speed snapshot pipeline if port 81 is blocked.
+   - **Enhanced Guided Face Enrollment**: Interactive wizard supporting **Single Capture** and **Multi-Angle Guided (3x samples: Front, Left 15°, Right 15°)**, real-time distance and positioning guidance, 12s countdown timer, and instant **Cancel Enrollment** button.
+   - Hosts a Web UI at **`https://camera.home.arpa`** (live face-box stream, multi-angle enroll, user list with `[IN VIEW]` badge, delete, clear, and calibration).
+   - **Recognized Face with liveness or valid guest QR** → encrypted ESP-NOW requests authorization for **Door Servo 3 (`GPIO26`)** on the Main Hub.
+   - **Unknown Face** (`2` consecutive detections, `4 s` cooldown) → ESP-NOW triggers the **4 s Siren Buzzer (`GPIO25`)**.
+
+3. **Camera 2 — License Plate OCR, QR Code & Barcode Recognition (`[env:cam_plate]` / `[env:cam_plate_qr]`, [`src/cam_plate/main.cpp`](src/cam_plate/main.cpp))**
+   - Runs 100% locally on-device (`320×240` grayscale in PSRAM):
+     - **QR Code & 1D Barcode Decoder ([`plate_code.cpp`](src/cam_plate/plate_code.cpp) + PSRAM-backed [`quirc`](src/cam_plate/quirc/))**: Decodes **QR codes** (`quirc`, any rotation), **Code 128** (Sets A/B/C, Mod-103 checksum), and **Code 39** barcodes containing the plate number (e.g. `ABC1234` or `PLATE:ABC1234`).
+     - **License Plate OCR Fallback ([`plate_ocr.cpp`](src/cam_plate/plate_ocr.cpp))**: Horizontal edge-energy ROI localization, Otsu adaptive thresholding, 2D connected-component character segmentation, and `16×16` zero-mean NCC template OCR (`0–9`, `A–Z`).
+   - **Real-Time MJPEG Live Video Stream**: Dedicated FreeRTOS streaming server on **Port 81** (`/stream`), real-time FPS badge, and 3:1 aspect plate reticle HUD.
+   - **1-Click Plate Authorization**: Floating HUD action button to instantly authorize any detected plate, QR, or barcode into NVS Flash with a single click.
+   - Supports live **Recognition Mode** switching saved to NVS Flash: **`Auto (QR / Barcode → OCR)`** (default in `[env:cam_plate]`), **`QR Code / Barcode Only`** (default in `[env:cam_plate_qr]`), or **`Plate OCR Only`**.
+   - Stores up to **20 authorized plate strings** and camera/recognition calibration in NVS Flash across reboots.
+   - Hosts a Web UI at **`https://plate.home.arpa`** (live quad/bounding-box stream, `QR CODE` / `BARCODE` / `OCR` source indicator, Add/Delete/Use Last Read plate manager with `[IN VIEW]` tracking, test buttons, mode/polarity/fuzzy/flash settings).
+   - **Authorized Plate / QR / Barcode** provides paired camera telemetry. The hub uses RFID for the car gate.
+   - **Unknown Plate / QR / Barcode** provides paired camera telemetry.
 
 ---
 
 ## Hardware Requirements
 
 - **1× ESP32 DevKit** (`esp32dev`) — Main Hub
-- **1× ESP32-S3 camera board** with OV2640-compatible camera and PSRAM
-- **CH340 USB-to-UART programmer** for camera flashing and live streaming, with 3.3 V logic on TX/RX.
+- **2× AI-Thinker ESP32-CAM (`HW-297`)** with OV2640 camera & 4 MB PSRAM
+- **USB-to-TTL (`FTDI` / `CP2102` / `CH340`) Programmer** (3.3 V UART TX/RX, for flashing `HW-297` boards; or an ESP32-CAM-MB daughterboard)
 - **Sensors & Actuators on Main Hub**:
   - Digital IR Flame Sensor (`DO` → `GPIO34`)
-  - Analog MQ-2 Smoke / Gas Sensor (`AO` → `GPIO35` on the measured 3 V-powered setup)
+  - Digital MQ-2 Smoke / Gas Sensor (`DO` → `GPIO35`)
   - PIR Motion Sensor (`OUT` → `GPIO27`)
   - HC-SR04 Ultrasonic Sensor (`TRIG` → `GPIO32`, `ECHO` → `GPIO33` via 5 V → 3.3 V resistor divider)
   - Passive Piezo Buzzer (`SIG` → `GPIO25`)
   - **3× 180° Servo Motors** (e.g., MG996R / DS3218, `500–2500 µs`): **Car Gate Servo 1 (`GPIO18`)**, **Car Gate Servo 2 (`GPIO19`)**, **Face Door Servo 3 (`GPIO26`)**
-  - **Dedicated 5 V ≥ 3 A Power Supply** (common `GND` shared with Main ESP32 and servos; ESP32-S3 camera board should be powered cleanly at **5 V** on the `5V` pin rather than a weak `3.3 V` regulator)
+  - **Dedicated 5 V ≥ 3 A Power Supply** (common `GND` shared with Main ESP32 and servos; `HW-297` boards should be powered cleanly at **5 V** on the `5V` pin rather than a weak `3.3 V` regulator)
 
 ---
 
@@ -57,35 +75,48 @@ A PlatformIO smart home system with an **ESP32 Hub**, an **ESP32-S3 camera**, an
 | **HW-104 Spoken Voice Speaker** | `L / R` (Audio In) | `GPIO4` | LEDC 312.5 kHz PWM (8-bit, Timer 3 Ch 6) | PAM8403 2×3W Class-D amplifier; non-blocking FreeRTOS natural spoken sentences & dual siren alarms |
 | **INMP441 I2S Microphone** | `SCK` (BCLK)<br>`WS` (LRCLK)<br>`SD` (Data)<br>`L/R` (Channel)<br>`VDD` | `GPIO17`<br>`GPIO16`<br>`GPIO23`<br>`GND`<br>`3V3` | Hardware I2S (`I2S_NUM_0`) | 16 kHz Master RX digital microphone; VDD connects strictly to 3.3V (NOT 5V) |
 | **Flame Sensor** | `DO` | `GPIO34` | Digital Input (`INPUT`) | Active-LOW (0V = Flame, 3.3V = Safe); potentiometer calibrated on module; siren trigger can be ignored via dashboard |
-| **MQ-2 Smoke Sensor** | `AO` | `GPIO35` | ADC1, 11 dB attenuation | The measured 3 V-powered setup uses a 2500 mV default threshold. |
+| **MQ-2 Smoke Sensor** | `DO` | `GPIO35` | Digital Input (`INPUT`) | Active-LOW (0V = Smoke/Gas, 3.3V = Clean); potentiometer calibrated on module; siren trigger can be ignored via dashboard |
 | **PIR Motion Sensor** | `OUT` | `GPIO27` | `INPUT_PULLDOWN` | Active `HIGH` (`3.3 V` logic); siren only activates during night window (**Midnight–7 AM**) |
 | **Ultrasonic Sensor** | `TRIG` | `GPIO32` | Digital Output | 10 µs trigger pulse every `60 ms` (`<= 25.0 cm` triggers siren) |
 | **Ultrasonic Sensor** | `ECHO` | `GPIO33` | Digital Input | **Use 5 V → 3.3 V voltage divider** |
 | **Buzzer** | `SIG` / `+` | `GPIO25` | LEDC Tone PWM (8-bit, Timer 2 Ch 4) | `700 Hz ↔ 1800 Hz` alarm siren |
-| **Car Gate Servo 1** | `PWM` | `GPIO18` | `ESP32Servo` 50 Hz (16-bit, Timer 0) | Opens `0° → 160°` on valid RFID UID `52411902` |
-| **Car Gate Servo 2** | `PWM` | `GPIO19` | `ESP32Servo` 50 Hz (16-bit, Timer 0) | Opens `0° → 160°` on valid RFID UID `52411902` |
+| **Car Gate Servo 1** | `PWM` | `GPIO18` | `ESP32Servo` 50 Hz (16-bit, Timer 0) | Opens `0° → 160°` (`5 s`) on valid RFID UID `52411902` |
+| **Car Gate Servo 2** | `PWM` | `GPIO19` | `ESP32Servo` 50 Hz (16-bit, Timer 0) | Opens `0° → 160°` (`5 s`) on valid RFID UID `52411902` |
 | **Face Door Servo 3** | `PWM` | `GPIO26` | `ESP32Servo` 50 Hz (16-bit, Timer 0) | Opens `0° → 160°` (`3 s`) on recognized face from Camera 1 |
 | **MFRC522 RFID Reader** | `SDA` / `SS`<br>`SCK`<br>`MOSI`<br>`MISO`<br>`RST` | `GPIO5`<br>`GPIO14`<br>`GPIO13`<br>`GPIO12`<br>`GPIO22` | Hardware SPI (`MFRC522`) | Reads 13.56 MHz RFID tags; accepted UID: `52411902` |
 
-For the **face door servo**, move its signal wire to main ESP32 **GPIO26**. Connect servo power to a supply rated for the motors' voltage and stall current. Connect the servo supply ground to the main ESP32 ground.
+### Camera 1 (`HW-297` Face Recognition) Runtime Wiring & Main ESP32 Hub Link
 
-For the measured **3 V-powered MQ-2 module**, connect `AO` directly to main ESP32 `GPIO35`, share ground, and leave `DO` disconnected. The default alarm threshold is **2500 mV** at GPIO35, based on a smoke reading of about 3000 mV on this setup. The firmware migrates saved 1200 mV thresholds from earlier builds and preserves other saved values. Keep `AO` within the ESP32 input rating. Winsen specifies 5 V for the bare MQ-2 heater, so verify each module's response at the supply voltage used. [Winsen MQ-2 datasheet](https://www.winsen-sensor.com/d/files/manual/mq-2.pdf?v=1.0.24) · [Espressif ADC documentation](https://docs.espressif.com/projects/arduino-esp32/en/latest/api/adc.html)
+At runtime, Camera 1 (`HW-297` AI-Thinker ESP32-CAM) requires **only 5 V power and common ground**—all face recognition events, heartbeats, and live video streams are transmitted wirelessly to the Main ESP32 Hub:
 
-### ESP32-S3 camera to laptop via CH340
+| `HW-297` Pin / Subsystem | Connection / Internal GPIO | Function & Best-Practice Wiring Notes |
+| --- | --- | --- |
+| **`5V`** | **Dedicated `5 V` Rail (`≥ 2 A`)** | Power via the `5V` pin (feeds onboard AMS1117-3.3V). **Never** power from the Main ESP32's `3V3` pin; add a `470 µF–1000 µF` bulk capacitor across `5V` and `GND` near the camera to prevent Wi-Fi/flash brownouts. |
+| **`GND`** | **Common `GND`** (Shared with Main ESP32 & Servos) | Tie all power supply, Main ESP32, servo, and `HW-297` grounds together. |
+| **`IO0`** | **Disconnected (Floating) at Runtime** | Must **only** be tied to `GND` while flashing firmware. Leave disconnected for normal boot. |
+| **`U0T` (`GPIO1`) / `U0R` (`GPIO3`)** | Optional USB-TTL `RX` / `TX` (`115200` baud) | Used for flashing or viewing `[FACE]` Serial debug logs; leave unconnected in standalone deployment. |
+| **Onboard Flash LED** | Internal `GPIO4` (LEDC Ch 2, 5 kHz, 8-bit) | Auto-flash hysteresis in low light (`sceneLuma < 0.18` → ON at duty `48`, `> 0.40` → OFF) or manual slider (`0–180`). |
+| **Onboard Red Status LED** | Internal `GPIO33` (Active-LOW) | Illuminates (`LOW`) when an enrolled face is recognized; turns off (`HIGH`) when idle or unknown. |
+| **OV2640 Camera Bus** | Internal `XCLK=0` (LEDC Ch 0), `SIOD=26`, `SIOC=27`, `PWDN=32`, `VSYNC=25`, `HREF=23`, `PCLK=22`, `D0..D7=5,18,19,21,36,39,34,35` | Captures `240×240` `RGB565` frames in PSRAM (`CAMERA_GRAB_LATEST`, double-buffered) with automatic self-healing if frame grabs stall. |
+| **Wireless Link → Main ESP32 Hub** | Wi-Fi SoftAP `SmartHome-Net` (`192.168.4.101` → `192.168.4.1`) | **Encrypted ESP-NOW** with a per-event challenge. The HTTP event fallback is disabled. |
 
-Leave the camera on the CH340 programmer after uploading the UART build. For a separate, wired 3.3 V logic adapter, connect adapter `TX` to camera `U0RXD` (GPIO44), adapter `RX` to `U0TXD` (GPIO43), and ground to ground. Use the camera board's rated power input. The camera has no servo or signal wires to the hub. [Espressif ESP32-S3 UART pin documentation](https://docs.espressif.com/projects/esp-hardware-design-guidelines/en/latest/esp32s3/schematic-checklist.html#uart)
+### Flashing the `HW-297` (ESP32-CAM) Boards via USB-TTL
 
-The camera targets are configured for the **ESP32-S3-CAM N16R8** with 16 MB of quad flash at 80 MHz and 8 MB of octal PSRAM. The app and settings keep the existing partition layout. Use the CH340 USB-to-UART programmer for the board sold with that adapter. [Espressif memory settings](https://docs.espressif.com/projects/arduino-esp32/en/latest/troubleshooting.html)
+`HW-297` has no onboard USB-UART bridge. Connect your 3.3 V USB-TTL adapter as follows:
 
-The camera firmware uses the ESP32-S3-EYE camera pinout. If you have a different ESP32-S3 camera board, verify its schematic before wiring or flashing. On the Espressif ESP32-S3-EYE, use the onboard USB port for power and flashing.
-
-The serial firmware uses Adafruit NeoPixel for the camera board's one addressable RGB LED. Equal red, green, and blue values produce white. Select the LED data GPIO that your board actually uses. Espressif's original DevKitC-1 uses GPIO48 and v1.1 uses GPIO38. An unmarked camera board may wire it differently. The light turns off when the preview closes or stops renewing it. [Espressif RGB LED pin assignments](https://docs.espressif.com/projects/esp-dev-kits/en/latest/esp32s3/esp32-s3-devkitc-1/user_guide_v1.1.html#hardware-revision-details) · [Adafruit NeoPixel Arduino guide](https://learn.adafruit.com/adafruit-neopixel-uberguide/arduino-library-use)
+| USB-TTL | `HW-297` Pin | Notes |
+| --- | --- | --- |
+| `5V` (or External 5 V PSU) | `5V` | Do **not** under-power; brownouts cause camera/Wi-Fi init failures |
+| `GND` | `GND` | Common ground |
+| `TX` | `U0R` (`GPIO3`) | Cross TX → RX |
+| `RX` | `U0T` (`GPIO1`) | Cross RX → TX |
+| *(Flash jumper only)* | **`IO0` → `GND`** | Tie `IO0` to `GND` and press **`RST`**, run `upload`, then **remove `IO0–GND`** and press **`RST`** to boot normally |
 
 ---
 
 ## Build & Upload (PlatformIO)
 
-[`platformio.ini`](platformio.ini) defines the firmware targets:
+[`platformio.ini`](platformio.ini) defines four environments:
 
 ```bash
 # Build all firmwares at once
@@ -94,108 +125,55 @@ pio run
 # 1) Flash Main ESP32 Hub (esp32dev)
 pio run -e esp32dev -t upload
 
-# 2) Flash ESP32-S3 camera for UART streaming
-pio run -e cam_face_stream_s3_standalone_uart -t upload
+# 2) Flash Camera 1 (Face Recognition HW-297) — IO0 grounded during upload
+pio run -e cam_face -t upload
 
+# 3) Flash Camera 2 (Auto: QR / Barcode + Plate OCR) — IO0 grounded during upload
+pio run -e cam_plate -t upload
+
+# 3b) Optional: Flash Camera 2 defaulting directly to QR Code / Barcode Only mode
+pio run -e cam_plate_qr -t upload
 ```
 
-Monitor the hub at **`115200` baud**. Close the camera serial monitor before running the bridge.
+Monitor any board at **`115200` baud**:
 ```bash
 pio device monitor -b 115200
 ```
 
 ---
 
-## Run the integrated UART system on Windows
+## Web Dashboards & Enrollment
 
-In VS Code, open **PlatformIO → Project Tasks**. For the hub, select **esp32dev → General → Upload**. To flash the camera, connect the CH340 programmer and close any preview or serial monitor using its COM port. Then expand the matching profile and select **General → Upload**. If both boards are connected, unplug the other board so PlatformIO can find the intended upload port automatically. [PlatformIO Project Tasks](https://docs.platformio.org/en/latest/integration/ide/vscode.html#project-tasks)
-
-| UART upload profile | LED data pin |
-| --- | --- |
-| `cam_face_stream_s3_uart_led48` | GPIO48 |
-
-This profile starts white illumination at full brightness (level 255 out of 255) when the updated laptop preview or face bridge starts streaming. The generic `cam_face_stream_s3_standalone_uart` profile uses an explicit `--light GPIO LEVEL` option.
-
-Set up the laptop Python environment in PowerShell. In the preview commands below, replace `COM5` with the CH340 port from Device Manager.
-
-```powershell
-py -3.11 -m venv "$env:LOCALAPPDATA\smarthome-face-venv"
-$facePython = "$env:LOCALAPPDATA\smarthome-face-venv\Scripts\python.exe"
-& $facePython -m pip install -r face_recigntion2\requirements.txt pyserial "setuptools<81"
-```
-
-If `dlib` needs to compile on your machine, install the C++ prerequisites listed in the [Windows face recognition setup](face_recigntion2/docs/03-implementation/setup.md).
-
-Connect Windows to **SmartHome-Net** and open **http://192.168.4.1**. Close any USB preview window that owns the camera COM port. Start the laptop bridge with the profile you tested.
-
-```powershell
-& $facePython tools\laptop_face_bridge.py --uart-port COM5 --resolution qvga --jpeg-quality 16
-```
-
-Press **E** in the preview to enroll a face (saved as `tools/known_faces/<name>-<n>.jpg` and grouped automatically per identity). Use `--resolution hvga` or `--resolution vga` if the tested cable profile sustains it. For headless operation, add `--no-gui`. If the hub and laptop are on your home network, pass the hub's home-network IP with `--hub`. Open the dashboard from the same network as the laptop.
-
-The laptop preview shows **RX FPS** for valid frames arriving over serial, **Preview FPS** for frames drawn in the window, and **AI FPS** for completed recognition passes. The model runs in a separate process and takes the newest frame when ready. The preview and dashboard keep using new frames while the model works. If RX FPS is low, close the bridge and measure the serial feed on its own with `& $facePython tools\usb_camera_preview.py --port COM5 --uart --resolution qvga --no-gui --frames 300`.
-
-The bridge tries TCP port **8080** and uses an available port if Windows rejects that bind with WinError 10013 or the port is already in use. The bridge prints the actual listening port and reports it to the dashboard. Use `--preview-port` to request a fixed port. If the laptop preview works but the dashboard reports **PREVIEW UNREACHABLE**, allow inbound access to the reported port from the trusted local network in Windows Firewall. [Windows socket error reference](https://learn.microsoft.com/en-us/windows/win32/winsock/windows-sockets-error-codes-2)
-
-To adjust brightness, add `--light GPIO LEVEL` with the GPIO from the uploaded profile. Use level 0 to keep the light off. The level range is 0–255.
-
-```powershell
-& $facePython tools\laptop_face_bridge.py --uart-port COM5 --resolution qvga --light 48 32
-```
-
-### Standalone USB and UART camera tests
-
-For the 30–40 FPS trial at HVGA (480×320), use the camera board's native USB connector if it exposes the ESP32-S3 USB data pins. The ESP32-S3 provides full-speed USB on GPIO20 (D+) and GPIO19 (D−). The separate CH340 programmer connects to UART0 and has its own test build. At its rated 2 Mbaud with 8N1 framing, it carries at most 195 KiB/s, or about 4.9 KiB per frame at 40 FPS before packet overhead. [Espressif USB device documentation](https://docs.espressif.com/projects/esp-usb/en/latest/esp32s3/usb_device.html) · [WCH CH340 datasheet](https://datasheet.lcsc.com/lcsc/2304140030_WCH-Jiangsu-Qin-Heng-CH340C_C84681.pdf)
-
-```bash
-python3 -m pip install pyserial opencv-python
-pio run -e cam_face_stream_s3_standalone_usb -t upload
-python3 tools/usb_camera_preview.py --list-ports
-python3 tools/usb_camera_preview.py --port /dev/ttyACM0 --resolution hvga
-```
-
-You can upload through the programmer, then move the cable to the camera's verified native USB connector. Select the port that appears after the firmware boots. On Windows use the listed `COM` port. If the CH340 programmer is your only connection, start the UART test at QVGA instead.
-
-```bash
-pio run -e cam_face_stream_s3_standalone_uart -t upload
-python3 tools/usb_camera_preview.py --port /dev/ttyUSB0 --uart --resolution qvga
-```
-
-The standalone preview accepts the same `--light GPIO LEVEL` option. On Windows, replace the COM port and select the verified data pin.
-
-```powershell
-& $facePython tools\usb_camera_preview.py --port COM5 --uart --resolution qvga --light 48 32
-```
-
-If the adapter or laptop driver is unreliable at 2 Mbaud, build and upload with `PLATFORMIO_BUILD_FLAGS=-DCAMERA_USB_UART_BAUD=921600` and add `--baud 921600` to the preview command.
-
-Measure reception without preview scaling or JPEG decoding. Repeat with `--resolution qvga` and `--resolution vga` to find the largest profile that sustains your target. Higher `--jpeg-quality` numbers use stronger compression. Compare settings in the same lighting and scene, as exposure and JPEG size affect throughput. Remove `--no-gui` for the resizable live preview.
-
-```bash
-python3 tools/usb_camera_preview.py --port /dev/ttyACM0 --resolution hvga --no-gui --frames 300
-```
-
-The receiver reports verified FPS, byte rate, gaps between frames, and damaged packets. The USB test transfers the sensor's JPEG bytes with a checksum and keeps only the newest frame for display. It uses the Python receiver and runs with Wi-Fi and recognition off.
-
-### Internet access while streaming
-
-The hub hotspot carries local dashboard and recognition traffic. Use Ethernet for internet access while connected to the hotspot, or connect the laptop and hub to your home Wi-Fi and pass the hub's address with `--hub`.
-
----
+Follow [Gate security deployment and verification](SECURITY_DEPLOYMENT.md) to provision the hub and cameras, configure trusted time, and set up HTTPS and the isolated device network. On the main dashboard, authorized operators can issue, edit, reactivate, or revoke guest QR passes. Use the Camera 1 HTTPS dashboard for enrollment, deletion, and viewing.
 
 ## Project Structure
 
 ```text
 .
-├── platformio.ini                 # Main hub and ESP32-S3 face-stream environments
-├── ├── include/
+├── platformio.ini                 # Multi-env build (esp32dev + cam_face + cam_plate + cam_plate_qr)
+├── partitions_cam_face.csv        # 4 MB partition table with "fr" face database partition
+├── include/
 │   ├── smart_home_json.h          # Shared JSON string escaping helper
-│   └── smart_home_protocol.h      # Hub hotspot and face event definitions
+│   └── smart_home_protocol.h      # Shared Wi-Fi SoftAP & ESP-NOW CamEventPacket definitions
 ├── src/
-│   ├── main.cpp                   # Main hub firmware (sensors, servos, Wi-Fi dashboard)
-│   ├── cam_common/                # Serial camera capture and sensor pinout
-│   └── cam_usb_stream/
-│       └── main.cpp               # ESP32-S3 USB CDC and CH340 UART camera firmware
+│   ├── main.cpp                   # Main Hub firmware (sensors, 3 servos, SoftAP, ESP-NOW, Web UI)
+│   ├── cam_common/
+│   │   ├── cam_hw.h               # Shared HW-297 LED, OV2640 sensor, and JPEG preview helpers
+│   │   ├── cam_hw.cpp
+│   │   ├── cam_net.h              # Shared STA + fallback AP + ESP-NOW sender helpers
+│   │   └── cam_net.cpp
+│   ├── cam_face/
+│   │   └── main.cpp               # Camera 1: ESP-DL MSR01/MNP01 + MobileFaceNet S8 + Flash DB
+│   └── cam_plate/
+│       ├── quirc/                 # PSRAM-backed MIT/ISC QR decoder core
+│       ├── plate_code.h           # Camera 2: QR Code (quirc) + Code 128 / Code 39 decoder
+│       ├── plate_code.cpp
+│       ├── plate_ocr.h            # Camera 2: On-device ALPR localization, CCL & 16x16 NCC OCR
+│       ├── plate_ocr.cpp
+│       └── main.cpp               # Camera 2 capture loop, mode switcher, NVS plate DB & Web UI
 └── README.md                      # Project documentation
 ```
+
+## Wired camera deployment
+
+Use the [UART deployment guide](UART_DEPLOYMENT.md) for the ESP32-S3 camera and secured hub.

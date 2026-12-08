@@ -1,6 +1,9 @@
 """Laptop HTTP preview and Wi-Fi hub feedback for the face bridge."""
 
 import errno
+import hashlib
+import hmac
+import ssl
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import secrets
@@ -13,7 +16,7 @@ import urllib.request
 FRAME_MAX_AGE = 1.5
 DEFAULT_PREVIEW_PORT = 8080
 UNKNOWN_CONFIRMATIONS = 3
-EVENT_COOLDOWN = {"recognized": 2.5, "unknown": 4.0}
+EVENT_COOLDOWN = {"recognized": 2.5, "unknown": 4.0, "guest": 0.0}
 
 
 class LaptopHubClient:
@@ -83,6 +86,11 @@ class LaptopHubClient:
                 cooldown = EVENT_COOLDOWN[result]
                 if now - frame_at <= FRAME_MAX_AGE and now - last_event.get(result, -float("inf")) >= cooldown:
                     verdict, event = candidate, result
+                    if result == "guest" or candidate.get("livenessVerified"):
+                        verdict = {**verdict, "frameAt": frame_at}
+                        with self._verdict_lock:
+                            if self._verdict is sample:
+                                self._verdict = None
                     last_event[result] = now
             if verdict is not None or now >= next_heartbeat or version != last_version:
                 next_heartbeat, last_version = now + 2.0, version
@@ -98,6 +106,62 @@ class LaptopHubClient:
                         print(f"[LAPTOP-HUB] Hub unavailable ({exc}). Camera preview continues.", flush=True)
                     link_failed = True
             stop.wait(0.1)
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+class SecureLaptopHubClient(LaptopHubClient):
+    def __init__(self, base_url, key_hex, ca_file, preview_port):
+        super().__init__("localhost", "127.0.0.1", preview_port)
+        origin = urllib.parse.urlsplit(base_url)
+        if origin.scheme != "https" or not origin.hostname or origin.username or origin.password or origin.path not in ("", "/") or origin.query or origin.fragment:
+            raise ValueError("Use the configured HTTPS gateway origin.")
+        self.key = bytes.fromhex(key_hex)
+        if len(self.key) != 32:
+            raise ValueError("Configure the 32-byte UART bridge key.")
+        self.feedback_url = base_url.rstrip("/") + "/api/uart/event"
+        self.challenge_url = base_url.rstrip("/") + "/api/uart/challenge"
+        self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}),
+            urllib.request.HTTPSHandler(context=ssl.create_default_context(cafile=ca_file)), _NoRedirect())
+        self._last_guest = ""
+        self._last_guest_at = 0.0
+
+    def observe(self, verdict, frame_at):
+        if verdict.get("result") == "guest":
+            token = verdict["token"]
+            if token != self._last_guest or frame_at - self._last_guest_at > 1.5:
+                super().observe(verdict, frame_at)
+            self._last_guest = token
+            self._last_guest_at = frame_at
+        elif verdict.get("result") == "recognized" and not verdict.get("livenessVerified"):
+            with self._verdict_lock:
+                current = self._verdict
+                preserve = current is not None and current[1].get("livenessVerified") and current[1].get("name") == verdict.get("name")
+            if not preserve:
+                super().observe({"result": "pending"}, frame_at)
+        else:
+            super().observe(verdict, frame_at)
+
+    def _post(self, event, version, verdict):
+        wire = {"heartbeat": "H", "recognized": "R", "unknown": "U", "guest": "Q"}[event]
+        if event == "heartbeat" and not version:
+            return
+        payload = wire + ":" + (verdict["token"] if event == "guest" else "")
+        with self._opener.open(self.challenge_url, timeout=1) as response:
+            nonce = response.read(33).decode("ascii")
+        if len(nonce) != 32 or any(ch not in "0123456789abcdef" for ch in nonce):
+            raise OSError("Hub returned an invalid challenge")
+        if verdict and "frameAt" in verdict and time.monotonic() - verdict["frameAt"] > FRAME_MAX_AGE:
+            return
+        data = (nonce + ":" + payload).encode("ascii")
+        tag = hmac.new(self.key, data, hashlib.sha256).hexdigest()
+        request = urllib.request.Request(self.feedback_url, (tag + ":" + payload).encode("ascii"),
+                                         headers={"Content-Type": "text/plain"})
+        with self._opener.open(request, timeout=1) as response:
+            response.read()
 
 
 def make_preview_server(bind, port, latest_frame):

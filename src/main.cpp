@@ -1,6 +1,9 @@
+#include "secure_ota.h"
+#include "gate_security.h"
+#include <esp_sntp.h>
 // Smart Home Automation, Safety & Access System (ESP32 Main Hub)
 // Features:
-// 1- Flame detection (digital flame sensor DO -> GPIO34)
+// 1- Flame detection (analog flame sensor AO -> GPIO34)
 // 2- Smoke & combustible gas detection (analog MQ-2 AO -> GPIO35)
 // 3- Motion detection (PIR digital sensor -> GPIO27)
 // 4- Non-blocking ultrasonic obstacle detection (HC-SR04 -> TRIG: GPIO32, ECHO: GPIO33)
@@ -8,9 +11,11 @@
 // 6- Single-servo pedestrian door control (GPIO26)
 // 7- High-decibel swept-frequency siren alarm (passive buzzer -> GPIO25 via LEDC)
 // 8- High-power Wi-Fi SoftAP ("SmartHome-Net" 192.168.4.1) + optional Home Wi-Fi STA uplink
-// 9- Laptop recognition events over Wi-Fi drive the door servo or intruder siren
+// 9- Wireless ESP-NOW receiver for 2x ESP32-CAM nodes:
+//    - Camera 1 (Face Recognition @ 192.168.4.101) -> triggers door servo or intruder siren
+//    - Camera 2 (Plate OCR @ 192.168.4.102)        -> triggers car gate servos or intruder siren
 // 10- Modern Responsive Web Admin Panel:
-//    - Live face camera video served by the laptop
+//    - Live side-by-side video feeds from both cameras (direct or Hub proxy)
 //    - Real-time gauge meters and status badges for all sensors
 //    - Interactive gate, door, and siren controls
 //    - Persistent settings in NVS (Preferences) for thresholds, timers, and Wi-Fi credentials
@@ -18,11 +23,13 @@
 
 #include <Arduino.h>
 #include <ESP32Servo.h>
+#include <HTTPClient.h>
 #include <Preferences.h>
 #include <WebServer.h>
 #include <WiFi.h>
 #include <SPI.h>
 #include <MFRC522.h>
+#include <esp_now.h>
 #include <esp_timer.h>
 #include <esp_wifi.h>
 #include <sys/time.h>
@@ -36,8 +43,15 @@
 // ---------------------------------------------------------------------------
 // Pin Definitions
 // ---------------------------------------------------------------------------
-constexpr int FIRE_SENSOR_PIN     = 34; // Flame DO (input-only)
-constexpr int MQ2_SENSOR_PIN      = 35; // MQ-2 AO (ADC1, input-only)
+constexpr int FIRE_SENSOR_PIN     = 34; // Flame AO (ADC1, input-only)
+constexpr int MQ2_SENSOR_PIN = 35; // MQ-2 AO (ADC1)
+constexpr unsigned long MQ2_SAMPLE_INTERVAL_MS = 100;
+constexpr int MQ2_DEFAULT_THRESHOLD_MV = 2500;
+constexpr int MQ2_MIN_THRESHOLD_MV = 150;
+constexpr int MQ2_MAX_THRESHOLD_MV = 2500;
+constexpr int MQ2_PREVIOUS_DEFAULT_THRESHOLD_MV = 1200;
+constexpr int MQ2_HYSTERESIS_MV = 50;
+constexpr char MQ2_THRESHOLD_KEY[] = "smk_mv_v2";
 constexpr int PIR_SENSOR_PIN      = 27; // PIR digital OUT (active-HIGH)
 constexpr int ULTRASONIC_TRIG_PIN = 32; // HC-SR04 TRIG (digital OUT)
 constexpr int ULTRASONIC_ECHO_PIN = 33; // HC-SR04 ECHO (digital IN; level shifted 5V->3.3V)
@@ -89,14 +103,7 @@ constexpr unsigned long ULTRASONIC_INTERVAL_MS = 60;
 constexpr unsigned long ULTRASONIC_TIMEOUT_US  = 20000; // ~3.4m timeout
 constexpr int ULTRASONIC_CONFIRM_READS         = 2;
 constexpr unsigned long ULTRASONIC_ALARM_HOLD_MS = 3000;
-constexpr unsigned long LAPTOP_TIMEOUT_MS = 6500;
-constexpr unsigned long MQ2_SAMPLE_INTERVAL_MS = 100;
-constexpr int MQ2_DEFAULT_THRESHOLD_MV = 2500;
-constexpr int MQ2_MIN_THRESHOLD_MV = 150;
-constexpr int MQ2_MAX_THRESHOLD_MV = 2500;
-constexpr int MQ2_PREVIOUS_DEFAULT_THRESHOLD_MV = 1200;
-constexpr int MQ2_HYSTERESIS_MV = 50;
-constexpr char MQ2_THRESHOLD_KEY[] = "smk_mv_v2";
+constexpr unsigned long CAM_ONLINE_TIMEOUT_MS  = 15000;
 
 // ---------------------------------------------------------------------------
 // RFID Reader (MFRC522 / RC522) on SPI — non-conflicting pins for the Hub
@@ -132,10 +139,10 @@ struct HubConfig {
   bool ultraTriggersSiren  = true;  // Trigger buzzer on ultrasonic proximity
   bool sirenMuted          = false; // Global siren mute switch
   bool fireActiveLow       = true;  // Digital DO active level (LOW = Flame, HIGH = Clean)
-  int smokeThresholdMv    = MQ2_DEFAULT_THRESHOLD_MV;  // At GPIO35
+  int smokeThresholdMv = MQ2_DEFAULT_THRESHOLD_MV;
   bool voiceSpokenEnabled  = true;  // Natural spoken voice sentences vs musical chimes
   float ultrasonicDistCm   = 25.0f; // Proximity trigger threshold
-  unsigned long gateHoldMs = 8000;  // Duration gate stays open after authorized RFID
+  unsigned long gateHoldMs = 5000;  // Duration gate stays open after recognized plate
   unsigned long doorHoldMs = 3000;  // Duration door stays open after recognized face
   unsigned long camAlarmMs = 4000;  // Intruder alarm siren duration
   bool pirScheduleEnabled  = true;  // Filter PIR siren by night window (midnight to 7 AM)
@@ -221,12 +228,9 @@ unsigned long sirenTestUntilMs = 0;
 
 unsigned long lastUltrasonicMs = 0;
 unsigned long ultrasonicAlarmUntilMs = 0;
-unsigned long gateHoldStartedMs = 0;
-unsigned long doorHoldStartedMs = 0;
-bool gateHoldStarted = false;
-bool doorHoldStarted = false;
+unsigned long plateGateUntilMs = 0;
+unsigned long doorOpenUntilMs = 0;
 unsigned long camAlarmUntilMs = 0;
-unsigned long rfidAlarmUntilMs = 0;
 
 int ultrasonicConfirmCount = 0;
 float lastDistanceCm = -1.0f;
@@ -325,8 +329,8 @@ bool isRfidHealthy() {
   }
   // Verify registers configured by PCD_Init() to catch brownout/power-glitch resets
   byte tMode = rfid.PCD_ReadRegister(MFRC522::TModeReg);
-  byte txAsk = rfid.PCD_ReadRegister(MFRC522::TxASKReg);
-  return (tMode == 0x80) && (txAsk == 0x40);
+  byte txAuto = rfid.PCD_ReadRegister(MFRC522::TxASKReg);
+  return (tMode == 0x80) && (txAuto == 0x40);
 }
 
 void hardwareResetRfidPin() {
@@ -378,6 +382,8 @@ int64_t echoTriggerUs = 0;
 
 // Camera Telemetry
 struct CamNodeTelemetry {
+  bool seen = false;
+  unsigned long lastSeenMs = 0;
   unsigned long lastEventMs = 0;
   uint8_t lastEvent = 0;
   int16_t lastMatchId = -1;
@@ -387,21 +393,21 @@ struct CamNodeTelemetry {
 };
 
 CamNodeTelemetry faceCamState;
+CamNodeTelemetry plateCamState;
 
-struct LaptopCameraStatus {
-  IPAddress address;
-  uint16_t port = 0;
-  uint32_t version = 0;
-  unsigned long lastSeenMs = 0;
-  bool seen = false;
-  bool framesOnline = false;
+// ESP-NOW Rx Queue
+struct IncomingCamPacket {
+  SmartHomeNet::CamEventPacket pkt;
+  uint8_t srcMac[6];
 };
 
-LaptopCameraStatus laptopCamera;
-
-bool laptopConnected(unsigned long now) {
-  return laptopCamera.seen && now - laptopCamera.lastSeenMs <= LAPTOP_TIMEOUT_MS;
-}
+constexpr size_t RX_QUEUE_CAP = 8;
+portMUX_TYPE rxMux = portMUX_INITIALIZER_UNLOCKED;
+IncomingCamPacket rxQueue[RX_QUEUE_CAP];
+volatile size_t rxHead = 0;
+volatile size_t rxTail = 0;
+volatile uint32_t rxDropped = 0;
+bool espNowReady = false;
 
 WebServer server(80);
 
@@ -423,7 +429,7 @@ void loadConfigFromNvs() {
   g_cfg.smokeThresholdMv = constrain(smokeThreshold, MQ2_MIN_THRESHOLD_MV, MQ2_MAX_THRESHOLD_MV);
   g_cfg.voiceSpokenEnabled   = prefs.getBool("v_spoken", true);
   g_cfg.ultrasonicDistCm     = prefs.getFloat("ultra_cm", 25.0f);
-  g_cfg.gateHoldMs           = prefs.getULong("gate_ms", 8000);
+  g_cfg.gateHoldMs           = prefs.getULong("gate_ms", 5000);
   g_cfg.doorHoldMs           = prefs.getULong("door_ms", 3000);
   g_cfg.camAlarmMs           = prefs.getULong("cam_ms", 4000);
   g_cfg.motionTriggersSiren  = prefs.getBool("mot_siren", true);
@@ -444,7 +450,7 @@ void loadConfigFromNvs() {
   prefs.end();
 
   g_cfg.ultrasonicDistCm = constrain(g_cfg.ultrasonicDistCm, 5.0f, 150.0f);
-  g_cfg.gateHoldMs = constrain(g_cfg.gateHoldMs, 3000UL, 60000UL);
+  g_cfg.gateHoldMs = constrain(g_cfg.gateHoldMs, 1000UL, 30000UL);
   g_cfg.doorHoldMs = constrain(g_cfg.doorHoldMs, 1000UL, 30000UL);
   g_cfg.camAlarmMs = constrain(g_cfg.camAlarmMs, 1000UL, 20000UL);
   g_cfg.pirStartHour = constrain(g_cfg.pirStartHour, 0, 23);
@@ -478,13 +484,55 @@ void saveConfigToNvs() {
 }
 
 // ---------------------------------------------------------------------------
+// ESP-NOW Receive Callback (Core 2.0.x API)
+// ---------------------------------------------------------------------------
+void onEspNowRecv(const uint8_t *mac_addr, const uint8_t *data, int len) {
+  if (!data || len != static_cast<int>(sizeof(SmartHomeNet::CamEventPacket))) {
+    return;
+  }
+  SmartHomeNet::CamEventPacket pkt;
+  memcpy(&pkt, data, sizeof(pkt));
+  if (pkt.magic != SmartHomeNet::PACKET_MAGIC) {
+    return;
+  }
+  if (!mac_addr) return;
+
+  portENTER_CRITICAL(&rxMux);
+  size_t nextHead = (rxHead + 1) % RX_QUEUE_CAP;
+  if (nextHead == rxTail) {
+    rxDropped++;
+  } else {
+    rxQueue[rxHead].pkt = pkt;
+    if (mac_addr) {
+      memcpy(rxQueue[rxHead].srcMac, mac_addr, 6);
+    } else {
+      memset(rxQueue[rxHead].srcMac, 0, 6);
+    }
+    rxHead = nextHead;
+  }
+  portEXIT_CRITICAL(&rxMux);
+}
+
+bool popCamPacket(IncomingCamPacket &out) {
+  bool hasItem = false;
+  portENTER_CRITICAL(&rxMux);
+  if (rxTail != rxHead) {
+    out = rxQueue[rxTail];
+    rxTail = (rxTail + 1) % RX_QUEUE_CAP;
+    hasItem = true;
+  }
+  portEXIT_CRITICAL(&rxMux);
+  return hasItem;
+}
+
+// ---------------------------------------------------------------------------
 // Servo Helper Functions
 // ---------------------------------------------------------------------------
 int servoAngleToPulseUs(int angle) {
-  // Map the complete mechanical gate travel to the configured pulse range.
+  // Clamped to 160° maximum to maintain safety margin against motor stall and gear breakage
   int clamped = constrain(angle, 0, 160);
   long span = static_cast<long>(SERVO_MAX_US - SERVO_MIN_US);
-  return SERVO_MIN_US + static_cast<int>((clamped * span + 80L) / 160L);
+  return SERVO_MIN_US + static_cast<int>((clamped * span + 90L) / 180L);
 }
 
 bool attachGateServo(Servo &servo, int pin, int initialAngle, const char *label) {
@@ -506,7 +554,6 @@ int stepServoAngle(int current, int target, int maxStep) {
 }
 
 void setGateOpen(bool open) {
-  gateHoldStarted = false;
   if (gateOpen == open) return;
   gateOpen = open;
   targetServo1Angle = gateOpen ? SERVO1_OPEN_ANGLE : SERVO1_CLOSED_ANGLE;
@@ -521,7 +568,6 @@ void setGateOpen(bool open) {
 }
 
 void setDoorOpen(bool open) {
-  doorHoldStarted = false;
   if (doorOpen == open) return;
   doorOpen = open;
   targetDoor3Angle = doorOpen ? DOOR3_OPEN_ANGLE : DOOR3_CLOSED_ANGLE;
@@ -550,10 +596,10 @@ void onVoiceCommandReceived(VoiceCommand cmd) {
       setLightState(!lightState);
       break;
     case CMD_OPEN_DOOR:
-      setDoorOpen(true);
+      // Microphone input has no authenticated identity.
       break;
     case CMD_OPEN_GATE:
-      setGateOpen(true);
+      // Microphone input has no authenticated identity.
       break;
     case CMD_SIREN_MUTE:
       g_cfg.sirenMuted = true;
@@ -699,24 +745,21 @@ void updateUltrasonicSensor(unsigned long now) {
 }
 
 void updateServosControl(unsigned long now) {
-  updateAllServos(now);
-  if (gateOpen && currentServo1Angle == SERVO1_OPEN_ANGLE && currentServo2Angle == SERVO2_OPEN_ANGLE) {
-    if (!gateHoldStarted) {
-      gateHoldStartedMs = now;
-      gateHoldStarted = true;
-    } else if (now - gateHoldStartedMs >= g_cfg.gateHoldMs) {
+  if (gateOpen) {
+    if (plateGateUntilMs == 0 || static_cast<long>(plateGateUntilMs - now) <= 0) {
+      plateGateUntilMs = 0;
       setGateOpen(false);
     }
   }
 
-  if (doorOpen && currentDoor3Angle == DOOR3_OPEN_ANGLE) {
-    if (!doorHoldStarted) {
-      doorHoldStartedMs = now;
-      doorHoldStarted = true;
-    } else if (now - doorHoldStartedMs >= g_cfg.doorHoldMs) {
+  if (doorOpen) {
+    if (doorOpenUntilMs == 0 || static_cast<long>(doorOpenUntilMs - now) <= 0) {
+      doorOpenUntilMs = 0;
       setDoorOpen(false);
     }
   }
+
+  updateAllServos(now);
 }
 
 // ---------------------------------------------------------------------------
@@ -787,20 +830,35 @@ const char *eventTypeName(uint8_t ev) {
 // ---------------------------------------------------------------------------
 // Camera Event Dispatcher
 // ---------------------------------------------------------------------------
-void handleCamEvent(const SmartHomeNet::CamEventPacket &pkt, unsigned long now) {
-  CamNodeTelemetry *telemetry = nullptr;
-
-  if (pkt.source == SmartHomeNet::CAM_SOURCE_FACE) {
-    telemetry = &faceCamState;
-  } else {
+void handleCamEvent(const IncomingCamPacket &item, unsigned long now) {
+  const auto &pkt = item.pkt;
+  // The plate camera reports connectivity for bench diagnostics. RFID owns car-gate access.
+  if (pkt.source == SmartHomeNet::CAM_SOURCE_PLATE) {
+    plateCamState.seen = true;
+    plateCamState.lastSeenMs = now;
     return;
   }
+  if (pkt.source != SmartHomeNet::CAM_SOURCE_FACE) return;
+  auto *telemetry = &faceCamState;
+
+  telemetry->seen = true;
+  telemetry->lastSeenMs = now;
 
   if (pkt.event == SmartHomeNet::CAM_EVENT_HEARTBEAT) {
     return;
   }
 
-  // Deduplicate Dual-Path (ESP-NOW + HTTP POST) deliveries for the same camera event
+  if (pkt.event == SmartHomeNet::CAM_EVENT_GUEST_QR) {
+    if (!doorOpen && GateSecurity::redeem(pkt.label, now)) {
+      camAlarmUntilMs = 0;
+      doorOpenUntilMs = now + g_cfg.doorHoldMs;
+      setDoorOpen(true);
+      addEventLog("success", "Guest pass accepted");
+    }
+    return;
+  }
+
+  // Group repeated observations of the same face without reusing a radio challenge.
   if (telemetry->lastEventMs != 0) {
     bool sameSeq = (pkt.seq != 0 && pkt.seq == telemetry->lastSeq &&
                     (now - telemetry->lastEventMs < 2000));
@@ -825,14 +883,19 @@ void handleCamEvent(const SmartHomeNet::CamEventPacket &pkt, unsigned long now) 
 
   char logMsg[72];
   if (pkt.event == SmartHomeNet::CAM_EVENT_RECOGNIZED) {
+    if (GateSecurity::lockedDown()) return;
+    GateSecurity::knownFace();
+    GateSecurity::audit("face-camera", "face-allowed", "");
     camAlarmUntilMs = 0; // Cancel camera alarm on valid authorization
     if (pkt.source == SmartHomeNet::CAM_SOURCE_FACE) {
+      doorOpenUntilMs = now + g_cfg.doorHoldMs;
       setDoorOpen(true);
       snprintf(logMsg, sizeof(logMsg), "Face recognized: \"%s\" (%u%%) -> Door unlocked",
                telemetry->lastLabel, pkt.confidence);
       addEventLog("success", logMsg);
     }
   } else if (pkt.event == SmartHomeNet::CAM_EVENT_UNKNOWN) {
+    GateSecurity::unknownFace(now);
     camAlarmUntilMs = now + g_cfg.camAlarmMs;
     startSiren(now);
     if (g_cfg.voiceSpokenEnabled) speakSentence(VOICE_SENT_ACCESS_DENIED);
@@ -842,77 +905,15 @@ void handleCamEvent(const SmartHomeNet::CamEventPacket &pkt, unsigned long now) 
   }
 }
 
-// The browser gets the preview from the Wi-Fi peer that registered it.
-bool readIntegerArg(const char *name, long minimum, long maximum, long &value) {
-  String arg = server.arg(name);
-  value = arg.toInt();
-  return value >= minimum && value <= maximum && arg == String(value);
-}
-
-void handleApiLaptopEvent() {
-  const unsigned long now = millis();
-  const IPAddress sender = server.client().remoteIP();
-  const String event = server.arg("event");
-  const String online = server.arg("online");
-  long port, version;
-  if ((online != "0" && online != "1") || !readIntegerArg("port", 1, 65535, port) ||
-      !readIntegerArg("version", 0, INT32_MAX, version) || (version != 0) != (online == "1") ||
-      (event != "heartbeat" && event != "recognized" && event != "unknown")) {
-    server.send(400, "application/json", "{\"error\":\"invalid laptop event\"}");
-    return;
-  }
-  if (laptopConnected(now) && sender != laptopCamera.address) {
-    server.send(409, "application/json", "{\"error\":\"another laptop is active\"}");
-    return;
-  }
-
-  SmartHomeNet::CamEventPacket packet = {};
-  if (event != "heartbeat") {
-    long seq, confidence, matchId;
-    String label = server.arg("label");
-    bool recognized = event == "recognized";
-    if (online != "1" || !readIntegerArg("seq", 1, INT32_MAX, seq) ||
-        !readIntegerArg("confidence", 0, 100, confidence) ||
-        !readIntegerArg("matchId", recognized ? 0 : -1, recognized ? INT16_MAX : -1, matchId) ||
-        label.isEmpty() || label.length() >= sizeof(packet.label)) {
-      server.send(400, "application/json", "{\"error\":\"invalid recognition result\"}");
-      return;
-    }
-    packet.source = SmartHomeNet::CAM_SOURCE_FACE;
-    packet.event = recognized ? SmartHomeNet::CAM_EVENT_RECOGNIZED : SmartHomeNet::CAM_EVENT_UNKNOWN;
-    packet.seq = static_cast<uint32_t>(seq);
-    packet.matchId = static_cast<int16_t>(matchId);
-    packet.confidence = static_cast<uint8_t>(confidence);
-    memcpy(packet.label, label.c_str(), label.length());
-  }
-
-  laptopCamera.address = sender;
-  laptopCamera.port = static_cast<uint16_t>(port);
-  laptopCamera.version = static_cast<uint32_t>(version);
-  laptopCamera.lastSeenMs = now;
-  laptopCamera.seen = true;
-  laptopCamera.framesOnline = online == "1";
-  if (event != "heartbeat") {
-    handleCamEvent(packet, now);
-  }
-  server.send(200, "application/json", "{\"ok\":true}");
-}
-
 // ---------------------------------------------------------------------------
 // Web API: Status Endpoint (/api/status)
 // ---------------------------------------------------------------------------
 void handleApiStatus() {
   unsigned long now = millis();
-  bool camAlarmActive = (camAlarmUntilMs != 0 && static_cast<long>(camAlarmUntilMs - now) > 0) ||
-                        (rfidAlarmUntilMs != 0 && static_cast<long>(rfidAlarmUntilMs - now) > 0);
+  bool camAlarmActive = (camAlarmUntilMs != 0 && static_cast<long>(camAlarmUntilMs - now) > 0);
   bool sirenTestActive = (sirenTestUntilMs != 0 && static_cast<long>(sirenTestUntilMs - now) > 0);
-  bool laptopOnline = laptopConnected(now);
-  bool faceOnline = laptopOnline && laptopCamera.framesOnline;
-  String streamUrl;
-  if (faceOnline) {
-    streamUrl = "http://" + laptopCamera.address.toString() + ":" + String(laptopCamera.port) +
-                "/stream?v=" + String(laptopCamera.version);
-  }
+  bool faceOnline = faceCamState.seen && (now - faceCamState.lastSeenMs <= CAM_ONLINE_TIMEOUT_MS);
+  bool plateOnline = plateCamState.seen && (now - plateCamState.lastSeenMs <= CAM_ONLINE_TIMEOUT_MS);
 
   time_t nowClock = time(nullptr);
   struct tm ti;
@@ -922,6 +923,11 @@ void handleApiStatus() {
   char timeOnly[16];
   strftime(timeOnly, sizeof(timeOnly), "%H:%M:%S", &ti);
   bool pirSchedActive = g_cfg.pirScheduleEnabled ? isPirScheduleActive() : true;
+
+  uint32_t droppedSnapshot = 0;
+  portENTER_CRITICAL(&rxMux);
+  droppedSnapshot = rxDropped;
+  portEXIT_CRITICAL(&rxMux);
 
   char uptimeBuf[16];
   formatUptime(now / 1000, uptimeBuf, sizeof(uptimeBuf));
@@ -965,6 +971,7 @@ void handleApiStatus() {
   json += "\"servo2\":" + String(currentServo2Angle) + ",";
   json += "\"doorOpen\":" + String(doorOpen ? "true" : "false") + ",";
   json += "\"door3\":" + String(currentDoor3Angle) + ",";
+  json += "\"rxDropped\":" + String(droppedSnapshot) + ",";
 
   // Wi-Fi Telemetry
   bool staConnected = (WiFi.status() == WL_CONNECTED);
@@ -980,14 +987,19 @@ void handleApiStatus() {
 
   // Cameras
   json += "\"faceCam\":{\"online\":" + String(faceOnline ? "true" : "false") +
-          ",\"laptopOnline\":" + String(laptopOnline ? "true" : "false") +
-          ",\"streamUrl\":\"" + streamUrl + "\"" +
           ",\"event\":\"" + String(eventTypeName(faceCamState.lastEvent)) + "\"" +
           ",\"id\":" + String(faceCamState.lastMatchId) +
           ",\"conf\":" + String(faceCamState.lastConfidence) +
           ",\"label\":\"" + smartHomeJsonEscape(faceCamState.lastLabel) + "\"" +
-          ",\"ageSec\":" + String(laptopOnline ? ((now - laptopCamera.lastSeenMs) / 1000) : 9999) +
+          ",\"ageSec\":" + String(faceCamState.seen ? ((now - faceCamState.lastSeenMs) / 1000) : 9999) +
           ",\"eventAgeSec\":" + String(faceCamState.lastEventMs > 0 ? ((now - faceCamState.lastEventMs) / 1000) : 9999) + "},";
+
+  json += "\"plateCam\":{\"online\":" + String(plateOnline ? "true" : "false") +
+          ",\"event\":\"" + String(eventTypeName(plateCamState.lastEvent)) + "\"" +
+          ",\"id\":" + String(plateCamState.lastMatchId) +
+          ",\"conf\":" + String(plateCamState.lastConfidence) +
+          ",\"label\":\"" + smartHomeJsonEscape(plateCamState.lastLabel) + "\"" +
+          ",\"ageSec\":" + String(plateCamState.seen ? ((now - plateCamState.lastSeenMs) / 1000) : 9999) + "},";
 
   // RFID Telemetry
   json += "\"rfid\":{";
@@ -1066,15 +1078,19 @@ void handleApiControl() {
   unsigned long now = millis();
 
   if (action == "gate_open") {
+    plateGateUntilMs = now + g_cfg.gateHoldMs;
     setGateOpen(true);
     addEventLog("info", "Manual control: Car gate opened");
   } else if (action == "gate_close") {
+    plateGateUntilMs = 0;
     setGateOpen(false);
     addEventLog("info", "Manual control: Car gate closed");
   } else if (action == "door_open") {
+    doorOpenUntilMs = now + g_cfg.doorHoldMs;
     setDoorOpen(true);
     addEventLog("info", "Manual control: Face door unlocked");
   } else if (action == "door_close") {
+    doorOpenUntilMs = 0;
     setDoorOpen(false);
     addEventLog("info", "Manual control: Face door locked");
   } else if (action == "siren_test") {
@@ -1084,7 +1100,6 @@ void handleApiControl() {
   } else if (action == "siren_silence") {
     sirenTestUntilMs = 0;
     camAlarmUntilMs = 0;
-    rfidAlarmUntilMs = 0;
     ultrasonicAlarmUntilMs = 0;
     stopSiren();
     addEventLog("info", "Manual control: Alarm silenced");
@@ -1220,7 +1235,16 @@ void handleApiTime() {
 // ---------------------------------------------------------------------------
 // Web API: Update Settings (/api/config)
 // ---------------------------------------------------------------------------
+bool readIntegerArg(const char *name, long minimum, long maximum, long &value) {
+  String arg = server.arg(name);
+  value = arg.toInt();
+  return value >= minimum && value <= maximum && arg == String(value);
+}
+
 void handleApiConfig() {
+  if (server.hasArg("fire_siren"))  g_cfg.fireTriggersSiren = (server.arg("fire_siren").toInt() != 0);
+  if (server.hasArg("smoke_siren")) g_cfg.smokeTriggersSiren = (server.arg("smoke_siren").toInt() != 0);
+  if (server.hasArg("fire_actlow")) g_cfg.fireActiveLow = (server.arg("fire_actlow").toInt() != 0);
   if (server.hasArg("smoke_mv")) {
     long threshold;
     if (!readIntegerArg("smoke_mv", MQ2_MIN_THRESHOLD_MV, MQ2_MAX_THRESHOLD_MV, threshold)) {
@@ -1229,12 +1253,9 @@ void handleApiConfig() {
     }
     g_cfg.smokeThresholdMv = threshold;
   }
-  if (server.hasArg("fire_siren"))  g_cfg.fireTriggersSiren = (server.arg("fire_siren").toInt() != 0);
-  if (server.hasArg("smoke_siren")) g_cfg.smokeTriggersSiren = (server.arg("smoke_siren").toInt() != 0);
-  if (server.hasArg("fire_actlow")) g_cfg.fireActiveLow = (server.arg("fire_actlow").toInt() != 0);
   if (server.hasArg("voice_spoken")) g_cfg.voiceSpokenEnabled = (server.arg("voice_spoken").toInt() != 0);
   if (server.hasArg("ultra_cm"))    g_cfg.ultrasonicDistCm = constrain(server.arg("ultra_cm").toFloat(), 5.0f, 150.0f);
-  if (server.hasArg("gate_ms"))     g_cfg.gateHoldMs = constrain(server.arg("gate_ms").toInt(), 3000, 60000);
+  if (server.hasArg("gate_ms"))     g_cfg.gateHoldMs = constrain(server.arg("gate_ms").toInt(), 1000, 30000);
   if (server.hasArg("door_ms"))     g_cfg.doorHoldMs = constrain(server.arg("door_ms").toInt(), 1000, 30000);
   if (server.hasArg("cam_ms"))      g_cfg.camAlarmMs = constrain(server.arg("cam_ms").toInt(), 1000, 20000);
   if (server.hasArg("mot_siren"))   g_cfg.motionTriggersSiren = (server.arg("mot_siren").toInt() != 0);
@@ -1253,56 +1274,13 @@ void handleApiConfig() {
 // ---------------------------------------------------------------------------
 // Web API: Update Home Wi-Fi Uplink (/api/wifi)
 // ---------------------------------------------------------------------------
-constexpr unsigned long STA_CONNECT_TIMEOUT_MS = 15000;
-bool staConnectActive = false;
-unsigned long staConnectStartedMs = 0;
-
-void stopStaAndKeepSoftAp(const char *logLevel, const char *logMsg) {
-  staConnectActive = false;
-  WiFi.setAutoReconnect(false);
-  WiFi.disconnect(true, false);
-  WiFi.mode(WIFI_AP);
-  WiFi.setSleep(false);
-  esp_wifi_set_ps(WIFI_PS_NONE);
-  WiFi.setTxPower(WIFI_POWER_15dBm);
-  esp_wifi_set_inactive_time(WIFI_IF_AP, 600);
-  if (logLevel && logMsg) {
-    addEventLog(logLevel, logMsg);
-  }
-}
-
-void startBoundedStaConnect() {
-  if (strlen(g_cfg.staSsid) == 0) {
-    return;
-  }
-  WiFi.mode(WIFI_AP_STA);
-  WiFi.setAutoReconnect(false);
-  WiFi.begin(g_cfg.staSsid, g_cfg.staPass);
-  staConnectActive = true;
-  staConnectStartedMs = millis();
-}
-
-void updateHubWiFi(unsigned long now) {
-  if (!staConnectActive) {
-    return;
-  }
-  if (WiFi.status() == WL_CONNECTED) {
-    staConnectActive = false;
-    return;
-  }
-  if (now - staConnectStartedMs >= STA_CONNECT_TIMEOUT_MS) {
-    stopStaAndKeepSoftAp(
-        "warning",
-        "Home Wi-Fi unreachable; stopped scanning to keep SoftAP stable");
-  }
-}
-
 void handleApiWifi() {
   if (server.hasArg("disconnect") && server.arg("disconnect").toInt() == 1) {
     g_cfg.staSsid[0] = '\0';
     g_cfg.staPass[0] = '\0';
     saveConfigToNvs();
-    stopStaAndKeepSoftAp("warning", "Home Wi-Fi cleared. Running in SoftAP-only mode.");
+    WiFi.disconnect(true);
+    addEventLog("warning", "Home Wi-Fi cleared. Running in SoftAP-only mode.");
     server.send(200, "application/json", "{\"disconnected\":true}");
     return;
   }
@@ -1317,12 +1295,11 @@ void handleApiWifi() {
     saveConfigToNvs();
 
     if (strlen(g_cfg.staSsid) > 0) {
-      startBoundedStaConnect();
+      WiFi.mode(WIFI_AP_STA);
+      WiFi.begin(g_cfg.staSsid, g_cfg.staPass);
       char msg[72];
       snprintf(msg, sizeof(msg), "Connecting to Home Wi-Fi: \"%s\"...", g_cfg.staSsid);
       addEventLog("info", msg);
-    } else {
-      stopStaAndKeepSoftAp("info", "Home Wi-Fi cleared. Running in SoftAP-only mode.");
     }
     server.send(200, "application/json", "{\"connecting\":true}");
     return;
@@ -1395,7 +1372,6 @@ void handleRoot() {
   /* Buttons */
   button,.btn{background:var(--primary);color:#fff;border:0;border-radius:8px;padding:7px 14px;font-size:.85rem;font-weight:600;cursor:pointer;text-decoration:none;display:inline-flex;align-items:center;gap:6px;transition:all .15s}
   button:hover,.btn:hover{background:var(--primary-hover)}
-  .btn[hidden]{display:none}
   button.danger{background:var(--danger)}
   button.danger:hover{background:#dc2626}
   button.warning{background:var(--warning);color:#0f172a}
@@ -1452,23 +1428,24 @@ void handleRoot() {
     <!-- Camera 1: Face Recognition -->
     <div class="card">
       <div class="card-title">
-        <span>Face camera via laptop</span>
+        <span>Camera 1: Face Recognition (HW-297)</span>
         <span id="cam1Status" class="badge b-off">CONNECTING...</span>
       </div>
       <div class="cam-box">
-        <img id="cam1Img" class="cam-img" alt="ESP32-S3 Face Camera Stream">
+        <img id="cam1Img" class="cam-img" alt="Camera 1 Face Recognition Stream">
         <div class="cam-overlay">
           <span id="cam1Tag" class="badge b-off">NO FACE</span>
+          <span id="cam1Fps" style="background:rgba(0,0,0,0.6);padding:2px 6px;border-radius:4px;font-size:.72rem">-- ms</span>
         </div>
       </div>
       <div class="cam-meta">
-        <div class="row"><span class="k">Last face event</span><span id="cam1Who" class="v">---</span></div>
+        <div class="row"><span class="k">Identified Person</span><span id="cam1Who" class="v">---</span></div>
         <div class="row"><span class="k">Link / Last Seen</span><span id="cam1Link" class="v">---</span></div>
       </div>
       <div class="cam-actions">
         <button onclick="triggerAction('door_open')">🔓 Unlock Door (Servo 3)</button>
         <button class="secondary" onclick="triggerAction('door_close')">🔒 Lock Door</button>
-        <a id="cam1LinkBtn" class="btn secondary" target="_blank" rel="noopener" hidden>Open Camera Stream ↗</a>
+        <a id="cam1LinkBtn" class="btn secondary" href="/api/cam/1/preview.jpg" target="_blank" rel="noopener">Open Camera Snapshot ↗</a>
       </div>
     </div>
 
@@ -1510,13 +1487,13 @@ void handleRoot() {
       </div>
     </div>
 
-    <!-- MQ-2 analog voltage on ADC1 GPIO35 -->
+    <!-- Smoke MQ-2 Sensor (Analog AO on GPIO35) -->
     <div class="card">
       <div class="card-title">
         <span>💨 Smoke MQ-2 (GPIO35)</span>
         <span id="smokeBadge" class="badge b-ok">CLEAN</span>
       </div>
-      <div class="row"><span class="k">Analog voltage (AO)</span><span id="smokeVal" class="v">---</span></div>
+      <div class="row"><span class="k">Analog signal</span><span id="smokeVal" class="v">Waiting</span></div>
       <div class="row"><span class="k">Siren Alarm Link</span><span id="smokeSirenBadge" class="badge b-ok">ARMED</span></div>
       <div style="margin-top:10px">
         <button id="btnToggleSmokeAlarm" class="secondary" style="width:100%;font-size:.78rem;padding:6px" onclick="triggerAction('toggle_sensor_alarm&sensor=smoke')">🔕 Ignore Smoke Alarm</button>
@@ -1675,6 +1652,7 @@ void handleRoot() {
       <div class="row"><span class="k">System Clock</span><span id="sysClockText" class="v">12:00:00 PM</span></div>
       <div class="row"><span class="k">System Uptime</span><span id="sysUptime" class="v">00:00:00</span></div>
       <div class="row"><span class="k">Free Heap Memory</span><span id="sysHeap" class="v">-- KB</span></div>
+      <div class="row"><span class="k">ESP-NOW Dropped</span><span id="rxDropped" class="v">0</span></div>
     </div>
   </div>
 
@@ -1725,7 +1703,7 @@ void handleRoot() {
         </div>
         <div class="form-row">
           <span>Car Gate Hold Open (ms)</span>
-          <input id="cfgGate" type="number" min="3000" max="60000" step="500">
+          <input id="cfgGate" type="number" min="1000" max="30000" step="500">
         </div>
         <div class="form-row">
           <span>Door Hold Open (ms)</span>
@@ -1786,46 +1764,57 @@ void handleRoot() {
 
 </div>
 
+<section class="card" id="guestPanel" hidden>
+  <h2>Guest Passes</h2>
+  <label for="guestSelect">Pass</label>
+  <select id="guestSelect"><option value="">New guest pass</option></select>
+  <p id="guestDetails"></p>
+  <label for="guestSeconds">Valid for from now (seconds)</label>
+  <input id="guestSeconds" type="number" min="1" max="86400" value="300">
+  <label for="guestMode">Entry policy</label>
+  <select id="guestMode"><option value="single">One entry</option><option value="repeat">Repeat entry until expiry</option></select>
+  <p>
+    <button class="btn" id="guestSubmit" type="button">Issue pass</button>
+    <button class="btn secondary" id="guestRevoke" type="button" hidden>Revoke</button>
+    <button class="btn secondary" id="guestShowQr" type="button" hidden>Show QR</button>
+  </p>
+  <p id="guestMessage" role="status"></p>
+  <img id="guestQr" alt="Guest access QR code" width="270" height="270" hidden>
+  <p><a href="/api/security/audit">Export security audit</a>
+    <button class="btn secondary" type="button" id="clearLockdown">Clear automated entry lockdown</button>
+  </p>
+</section>
 <script>
 let cfgLoaded = false;
-const cameraImage = document.getElementById('cam1Img');
-const cameraLink = document.getElementById('cam1LinkBtn');
-const cameraBadge = document.getElementById('cam1Status');
-let cameraUrl = '';
-let cameraRetryAt = 0;
-
-function setCameraBadge(text, state) {
-  cameraBadge.textContent = text;
-  cameraBadge.className = 'badge ' + state;
+function dashboardFetch(url, options = {}) {
+  const request = {...options};
+  if (request.method === 'POST') request.headers = {'X-Gate-Action': 'dashboard'};
+  return fetch(url, request);
 }
 
-cameraImage.onload = () => setCameraBadge('LIVE', 'b-ok');
-cameraImage.onerror = () => {
-  cameraImage.removeAttribute('src');
-  cameraRetryAt = Date.now() + 2500;
-  if (cameraUrl) setCameraBadge('PREVIEW UNREACHABLE', 'b-warn');
-};
-
-function updateCameraPreview(url) {
-  if (!url) {
-    cameraUrl = '';
-    cameraImage.removeAttribute('src');
-    cameraLink.hidden = true;
-    setCameraBadge('OFFLINE', 'b-off');
-    return;
-  }
-  if (url !== cameraUrl || (!cameraImage.hasAttribute('src') && Date.now() >= cameraRetryAt)) {
-    cameraUrl = url;
-    cameraLink.href = url;
-    cameraLink.hidden = false;
-    setCameraBadge('CONNECTING', 'b-warn');
-    cameraImage.src = url + '&t=' + Date.now();
-  }
+function pollSnapshot(camId, imgId, badgeId, perfId){
+  if (cam1MjpegActive) return;
+  const img = document.getElementById(imgId);
+  const next = new Image();
+  const t0 = performance.now();
+  next.onload = ()=>{
+    img.src = next.src;
+    document.getElementById(badgeId).textContent = "LIVE (SNAPSHOT)";
+    document.getElementById(badgeId).className = "badge b-ok";
+    document.getElementById(perfId).textContent = Math.round(performance.now() - t0) + " ms";
+    setTimeout(()=>pollSnapshot(camId, imgId, badgeId, perfId), 350);
+  };
+  next.onerror = ()=>{
+    document.getElementById(badgeId).textContent = "OFFLINE";
+    document.getElementById(badgeId).className = "badge b-bad";
+    setTimeout(()=>pollSnapshot(camId, imgId, badgeId, perfId), 1600);
+  };
+  next.src = "/api/cam/" + camId + "/preview.jpg?t=" + Date.now();
 }
 
 async function refreshStatus(){
   try{
-    const r = await fetch('/api/status');
+    const r = await dashboardFetch('/api/status');
     const d = await r.json();
 
     // Master Alarms
@@ -1868,7 +1857,7 @@ async function refreshStatus(){
       btnToggleFlame.textContent = d.cfg.fireSiren ? "🔕 Ignore Flame Alarm" : "🔔 Arm Flame Alarm";
     }
 
-    // Sensors: MQ-2 analog voltage at GPIO35
+    // Sensors: Smoke (analog AO on GPIO35)
     const sVal = document.getElementById('smokeVal');
     if (sVal) {
       sVal.textContent = d.smokeMv + " mV / " + d.cfg.smokeThresholdMv + " mV threshold";
@@ -2028,15 +2017,14 @@ async function refreshStatus(){
     document.getElementById('staStatus').textContent = d.wifi.staConnected ? (d.wifi.staSsid + " (" + d.wifi.staIp + ", " + d.wifi.staRssi + " dBm)") : (d.wifi.staSsid ? "Connecting..." : "Disabled");
     document.getElementById('sysUptime').textContent = d.uptimeStr;
     document.getElementById('sysHeap').textContent = Math.round(d.freeHeap/1024) + " KB";
+    document.getElementById('rxDropped').textContent = d.rxDropped;
 
     // Camera 1 (Face Cam) Telemetry
-    updateCameraPreview(d.faceCam.streamUrl);
     const c1Tag = document.getElementById('cam1Tag');
     c1Tag.textContent = d.faceCam.event;
     c1Tag.className = "badge " + (d.faceCam.event==='RECOGNIZED'?'b-ok':(d.faceCam.event==='UNKNOWN'?'b-bad':'b-off'));
     document.getElementById('cam1Who').textContent = d.faceCam.label + " (" + d.faceCam.conf + "%)";
-    document.getElementById('cam1Link').textContent = d.faceCam.online ? "Camera and laptop online" :
-      (d.faceCam.laptopOnline ? "Laptop online, camera offline" : "Laptop offline");
+    document.getElementById('cam1Link').textContent = d.faceCam.online ? ("Online (" + d.faceCam.ageSec + "s ago)") : "Offline";
 
     // RFID Car Gate Telemetry (Replaces plateCam)
     if(d.rfid){
@@ -2088,7 +2076,7 @@ async function refreshStatus(){
 }
 
 async function triggerAction(act){
-  await fetch('/api/control?action=' + act, {method:'POST'});
+  await dashboardFetch('/api/control?action=' + act, {method:'POST'});
   refreshStatus();
 }
 
@@ -2114,12 +2102,7 @@ async function saveSettings(){
     pir_eh: document.getElementById('cfgPirEH').value,
     pir_em: document.getElementById('cfgPirEM').value
   });
-  const response = await fetch('/api/config?' + p.toString(), {method:'POST'});
-  if (!response.ok) {
-    const error = await response.json();
-    alert(error.error || 'Could not save settings');
-    return;
-  }
+  await dashboardFetch('/api/config?' + p.toString(), {method:'POST'});
   alert('Settings saved to NVS!');
   cfgLoaded = false;
   refreshStatus();
@@ -2128,7 +2111,7 @@ async function saveSettings(){
 async function syncBrowserTime(){
   const now = new Date();
   const epoch = Math.floor(now.getTime() / 1000);
-  await fetch('/api/time?epoch=' + epoch, {method:'POST'});
+  await dashboardFetch('/api/time?epoch=' + epoch, {method:'POST'});
   alert('System clock synchronized with browser: ' + now.toLocaleTimeString());
   refreshStatus();
 }
@@ -2137,7 +2120,7 @@ async function setManualTime(){
   const h = document.getElementById('manHour').value;
   const m = document.getElementById('manMin').value;
   if(h === '' || m === ''){ alert('Please enter hour and minute'); return; }
-  await fetch('/api/time?hour=' + h + '&min=' + m, {method:'POST'});
+  await dashboardFetch('/api/time?hour=' + h + '&min=' + m, {method:'POST'});
   alert('System clock updated to ' + h.padStart(2,'0') + ':' + m.padStart(2,'0'));
   refreshStatus();
 }
@@ -2145,7 +2128,7 @@ async function setManualTime(){
 async function saveWifi(disconnect){
   if(disconnect){
     if(confirm('Disconnect from Home Wi-Fi?')){
-      await fetch('/api/wifi?disconnect=1', {method:'POST'});
+      await dashboardFetch('/api/wifi?disconnect=1', {method:'POST'});
       cfgLoaded = false;
       refreshStatus();
     }
@@ -2155,13 +2138,87 @@ async function saveWifi(disconnect){
   const pass = document.getElementById('staPass').value;
   if(!ssid){ alert('Please enter Wi-Fi SSID'); return; }
   const p = new URLSearchParams({ ssid: ssid, pass: pass });
-  await fetch('/api/wifi?' + p.toString(), {method:'POST'});
+  await dashboardFetch('/api/wifi?' + p.toString(), {method:'POST'});
   alert('Connecting to ' + ssid + '... Check status in a few seconds.');
   cfgLoaded = false;
   refreshStatus();
 }
 
-// Start live streams & polling
+const guest = id => document.getElementById(id);
+let guestPasses = [];
+let guestClockReady = false;
+
+function renderGuestSettings() {
+  const pass = guestPasses.find(item => item.id === guest('guestSelect').value);
+  guest('guestSeconds').value = pass && pass.active ?
+    Math.max(1, pass.expiry - Math.floor(Date.now() / 1000)) : 300;
+  guest('guestMode').value = pass && pass.repeat ? 'repeat' : 'single';
+  guest('guestDetails').textContent = pass ?
+    (pass.revoked ? 'Revoked' : pass.active ? 'Active' : 'Inactive') +
+      ' | Valid until ' + new Date(pass.expiry * 1000).toLocaleString() +
+      ' | Total entries ' + pass.used : '';
+  guest('guestSubmit').textContent = !pass ? 'Issue pass' : pass.active ? 'Save changes' : 'Reactivate pass';
+  guest('guestSubmit').disabled = !guestClockReady || Boolean(pass && pass.revoked);
+  guest('guestRevoke').hidden = !pass || pass.revoked;
+  guest('guestShowQr').hidden = !pass || !pass.active;
+  guest('guestQr').hidden = true;
+  guest('guestQr').removeAttribute('src');
+}
+
+async function refreshGuestPasses(selected = guest('guestSelect').value) {
+  const response = await dashboardFetch('/api/guest/passes');
+  if (response.status === 403) return;
+  guest('guestPanel').hidden = false;
+  if (!response.ok) throw new Error(await response.text());
+  const data = await response.json();
+  guestClockReady = data.clockReady;
+  guestPasses = data.passes;
+  const select = guest('guestSelect');
+  select.replaceChildren(new Option('New guest pass', ''));
+  guestPasses.forEach(pass => select.add(new Option(pass.id.slice(-8) +
+    (pass.revoked ? ' - Revoked' : pass.active ? ' - Active' : ' - Inactive'), pass.id)));
+  select.value = guestPasses.some(pass => pass.id === selected) ? selected : '';
+  renderGuestSettings();
+  if (!guestClockReady) guest('guestMessage').textContent = 'Guest entry requires synchronized hub time.';
+}
+
+async function saveGuestPass(revoke = false) {
+  const pass = guestPasses.find(item => item.id === guest('guestSelect').value);
+  const operation = revoke ? 'revoke' : !pass ? 'issue' : pass.active ? 'edit' : 'reactivate';
+  const params = new URLSearchParams({operation, id: pass ? pass.id : '',
+    seconds: guest('guestSeconds').value, mode: guest('guestMode').value});
+  guest('guestSubmit').disabled = true;
+  try {
+    const response = await dashboardFetch('/api/guest/passes?' + params, {method: 'POST'});
+    const message = await response.text();
+    if (!response.ok) throw new Error(message);
+    await refreshGuestPasses(message);
+    guest('guestMessage').textContent = revoke ? 'Pass revoked.' : 'Pass saved.';
+    if (!revoke) guest('guestShowQr').click();
+  } catch (error) {
+    await refreshGuestPasses().catch(() => {});
+    guest('guestMessage').textContent = error.message;
+  }
+}
+
+guest('guestSelect').onchange = renderGuestSettings;
+guest('guestSubmit').onclick = () => saveGuestPass();
+guest('guestRevoke').onclick = () => {
+  if (confirm('Permanently revoke this guest pass?')) saveGuestPass(true);
+};
+guest('guestShowQr').onclick = () => {
+  const image = guest('guestQr');
+  image.src = '/api/guest/qr?id=' + encodeURIComponent(guest('guestSelect').value) + '&t=' + Date.now();
+  image.hidden = false;
+};
+guest('clearLockdown').onclick = async () => {
+  const response = await dashboardFetch('/api/security/unlock', {method: 'POST'});
+  guest('guestMessage').textContent = await response.text();
+};
+refreshGuestPasses().catch(error => { guest('guestMessage').textContent = error.message; });
+
+// Start preview and status polling
+pollSnapshot(1, 'cam1Img', 'cam1Status', 'cam1Fps');
 refreshStatus();
 setInterval(refreshStatus, 1000);
 </script>
@@ -2173,86 +2230,64 @@ setInterval(refreshStatus, 1000);
 }
 
 // ---------------------------------------------------------------------------
-// Wi-Fi initialization
+// Wi-Fi & ESP-NOW Initialization
 // ---------------------------------------------------------------------------
-const char *resetReasonName(esp_reset_reason_t reason) {
-  switch (reason) {
-    case ESP_RST_POWERON:  return "POWERON";
-    case ESP_RST_EXT:      return "EXT";
-    case ESP_RST_SW:       return "SW";
-    case ESP_RST_PANIC:    return "PANIC";
-    case ESP_RST_INT_WDT:  return "INT_WDT";
-    case ESP_RST_TASK_WDT: return "TASK_WDT";
-    case ESP_RST_WDT:      return "WDT";
-    case ESP_RST_DEEPSLEEP:return "DEEPSLEEP";
-    case ESP_RST_BROWNOUT: return "BROWNOUT";
-    case ESP_RST_SDIO:     return "SDIO";
-    default:               return "UNKNOWN";
-  }
-}
-
 void onWiFiEvent(WiFiEvent_t event, WiFiEventInfo_t info) {
   if (event == ARDUINO_EVENT_WIFI_AP_STACONNECTED) {
-    char msg[72];
-    snprintf(msg, sizeof(msg), "Device connected to Hub SoftAP (%d active)", WiFi.softAPgetStationNum());
+    GateSecurity::recordStationEvent(info.wifi_ap_staconnected.mac, true);
+    char msg[64];
+    snprintf(msg, sizeof(msg), "Device connected to Hub SoftAP (%d active)", WiFi.softAPgetStationNum() + 1);
     addEventLog("info", msg);
   } else if (event == ARDUINO_EVENT_WIFI_AP_STADISCONNECTED) {
-    const uint8_t *mac = info.wifi_ap_stadisconnected.mac;
-    char msg[72];
-    snprintf(msg, sizeof(msg), "Device disconnected from SoftAP (aid=%u, ..:%02X:%02X, %d active)",
-             static_cast<unsigned>(info.wifi_ap_stadisconnected.aid),
-             mac[4], mac[5],
-             WiFi.softAPgetStationNum());
+    GateSecurity::recordStationEvent(info.wifi_ap_stadisconnected.mac, false);
+    char msg[64];
+    snprintf(msg, sizeof(msg), "Device disconnected from Hub SoftAP (%d active)", WiFi.softAPgetStationNum());
     addEventLog("info", msg);
   } else if (event == ARDUINO_EVENT_WIFI_STA_GOT_IP) {
-    staConnectActive = false;
-    char msg[72];
+    char msg[64];
     snprintf(msg, sizeof(msg), "Home Wi-Fi connected! Assigned IP: %s", WiFi.localIP().toString().c_str());
     addEventLog("success", msg);
-    configTime(0, 0, "pool.ntp.org", "time.google.com");
   } else if (event == ARDUINO_EVENT_WIFI_STA_DISCONNECTED) {
     static unsigned long lastStaDiscMs = 0;
     if (millis() - lastStaDiscMs >= 10000) {
       lastStaDiscMs = millis();
-      char msg[72];
-      snprintf(msg, sizeof(msg), "Home Wi-Fi station link disconnected (reason=%u)",
-               static_cast<unsigned>(info.wifi_sta_disconnected.reason));
-      addEventLog("warning", msg);
+      addEventLog("warning", "Home Wi-Fi station link disconnected");
     }
   }
 }
 
 void initHubWiFi() {
   WiFi.persistent(false);
-  WiFi.setAutoReconnect(false);
   WiFi.onEvent(onWiFiEvent);
 
-  bool hasSta = (strlen(g_cfg.staSsid) > 0);
-  WiFi.mode(hasSta ? WIFI_AP_STA : WIFI_AP);
+  const bool hasSta = strlen(g_cfg.staSsid) > 0;
+  const String password = GateSecurity::wifiPassword();
+  const bool hasDeviceNetwork = password.length() >= 16 && password.length() <= 63;
+  WiFi.mode(hasDeviceNetwork ? (hasSta ? WIFI_AP_STA : WIFI_AP) : (hasSta ? WIFI_STA : WIFI_OFF));
 
-  IPAddress apIp(SmartHomeNet::HUB_IP[0], SmartHomeNet::HUB_IP[1],
-                 SmartHomeNet::HUB_IP[2], SmartHomeNet::HUB_IP[3]);
-  IPAddress subnet(SmartHomeNet::SUBNET_MASK[0], SmartHomeNet::SUBNET_MASK[1],
-                   SmartHomeNet::SUBNET_MASK[2], SmartHomeNet::SUBNET_MASK[3]);
+  if (hasDeviceNetwork || hasSta) {
+    WiFi.setTxPower(WIFI_POWER_15dBm);
+    esp_wifi_set_inactive_time(WIFI_IF_AP, 600);
+    WiFi.setSleep(false);
+  }
 
-  // Start SoftAP first, then apply IP/gateway, disable modem sleep, and set a
-  // moderate TX power + generous inactivity timeout to avoid brownout drops
-  // and premature client disconnects on both laptops and mobile devices.
-  if (!WiFi.softAP(SmartHomeNet::AP_SSID, SmartHomeNet::AP_PASS, SmartHomeNet::WIFI_CHANNEL, 0, 8)) {
-    Serial.println("[WIFI] ERROR: WiFi.softAP() failed");
+  if (hasDeviceNetwork) {
+    IPAddress apIp(SmartHomeNet::HUB_IP[0], SmartHomeNet::HUB_IP[1],
+                   SmartHomeNet::HUB_IP[2], SmartHomeNet::HUB_IP[3]);
+    IPAddress subnet(SmartHomeNet::SUBNET_MASK[0], SmartHomeNet::SUBNET_MASK[1],
+                     SmartHomeNet::SUBNET_MASK[2], SmartHomeNet::SUBNET_MASK[3]);
+    if (!WiFi.softAPConfig(apIp, apIp, subnet) ||
+        !WiFi.softAP(SmartHomeNet::AP_SSID, password.c_str(), SmartHomeNet::WIFI_CHANNEL, 0, 8)) {
+      WiFi.softAPdisconnect(true);
+      Serial.println("Could not start the provisioned hub network.");
+    }
+  } else {
+    Serial.println("Hub access point requires provisioned security settings.");
   }
-  delay(50);
-  if (!WiFi.softAPConfig(apIp, apIp, subnet)) {
-    Serial.println("[WIFI] WARNING: WiFi.softAPConfig() failed");
-  }
-  WiFi.setSleep(false);
-  esp_wifi_set_ps(WIFI_PS_NONE);
-  WiFi.setTxPower(WIFI_POWER_15dBm);
-  esp_wifi_set_inactive_time(WIFI_IF_AP, 600);
 
   if (hasSta) {
-    Serial.printf("[WIFI] Connecting to Home Wi-Fi: %s (15s timeout)...\n", g_cfg.staSsid);
-    startBoundedStaConnect();
+    Serial.printf("[WIFI] Connecting to Home Wi-Fi: %s ...\n", g_cfg.staSsid);
+    WiFi.begin(g_cfg.staSsid, g_cfg.staPass);
   }
 }
 
@@ -2267,8 +2302,9 @@ void setup() {
   pinMode(LIGHT_PIN, OUTPUT);
 
   analogReadResolution(12);
-  analogSetPinAttenuation(MQ2_SENSOR_PIN, ADC_11db);
+  analogSetAttenuation(ADC_11db);
   pinMode(FIRE_SENSOR_PIN, INPUT);
+  analogSetPinAttenuation(MQ2_SENSOR_PIN, ADC_11db);
   pinMode(MQ2_SENSOR_PIN, INPUT);
   pinMode(PIR_SENSOR_PIN, INPUT_PULLDOWN);
 
@@ -2279,11 +2315,10 @@ void setup() {
 
   Serial.begin(115200);
   delay(200);
-  esp_reset_reason_t bootReset = esp_reset_reason();
-  Serial.printf("[BOOT] Reset reason: %d (%s)\n", static_cast<int>(bootReset), resetReasonName(bootReset));
 
   initDefaultSystemTime();
   loadConfigFromNvs();
+  GateSecurity::begin();
 
   // Servo timers (allocate Timers 0 & 1 for gate & door servos; Timer 2 = siren, Timer 3 = voice)
   ESP32PWM::allocateTimer(0);
@@ -2317,15 +2352,46 @@ void setup() {
 
   // Network initialization
   initHubWiFi();
+  // SNTP retries while interfaces come up, including a local server on the SoftAP.
+  if (*GateSecurity::ntpServer()) {
+    sntp_set_time_sync_notification_cb([](struct timeval *tv) { GateSecurity::clockSynchronized(tv->tv_sec); });
+    configTime(0, 0, GateSecurity::ntpServer());
+  }
 
-  // Web Server Routes
-  server.on("/", HTTP_GET, handleRoot);
-  server.on("/api/status", HTTP_GET, handleApiStatus);
-  server.on("/api/control", HTTP_POST, handleApiControl);
-  server.on("/api/config", HTTP_POST, handleApiConfig);
-  server.on("/api/time", HTTP_POST, handleApiTime);
-  server.on("/api/wifi", HTTP_POST, handleApiWifi);
-  server.on("/api/laptop/event", HTTP_POST, handleApiLaptopEvent);
+  // ESP-NOW
+  if (!GateSecurity::wiredCameraEnabled() && esp_now_init() == ESP_OK && GateSecurity::initCameraRadio()) {
+    esp_now_register_recv_cb(onEspNowRecv);
+    espNowReady = true;
+  } else {
+    Serial.println("ERROR: esp_now_init failed on Hub!");
+  }
+
+  // Dashboard routes are reachable only through the authenticated HTTPS ingress.
+  GateSecurity::bindDashboard(server);
+  GateSecurity::bindWiredCamera([](const SmartHomeNet::CamEventPacket &packet) {
+    IncomingCamPacket event = {};
+    event.pkt = packet;
+    handleCamEvent(event, millis());
+  });
+  server.on("/api/security/ota", [] {
+    if (!GateSecurity::dashboardAuthorized(server, true)) return;
+    if (server.method() != HTTP_GET && (server.method() != HTTP_POST ||
+        gateOpen || doorOpen || lastAlarmActive)) {
+      server.send(409, "text/plain", "Wait until the gates and alarms are idle.");
+      return;
+    }
+    SecureOta::handle(server, "smarthome_hub");
+  });
+  server.on("/", HTTP_GET, [] { if (GateSecurity::dashboardAuthorized(server, false)) handleRoot(); });
+  server.on("/api/status", HTTP_GET, [] { if (GateSecurity::dashboardAuthorized(server, false)) handleApiStatus(); });
+  server.on("/api/control", HTTP_POST, [] {
+    if (!GateSecurity::dashboardAuthorized(server, true)) return;
+    GateSecurity::audit("operator", "manual-control", server.arg("action").substring(0, 32).c_str());
+    handleApiControl();
+  });
+  server.on("/api/config", HTTP_POST, [] { if (GateSecurity::dashboardAuthorized(server, true)) handleApiConfig(); });
+  server.on("/api/time", HTTP_POST, [] { if (GateSecurity::dashboardAuthorized(server, true)) handleApiTime(); });
+  server.on("/api/wifi", HTTP_POST, [] { if (GateSecurity::dashboardAuthorized(server, true)) handleApiWifi(); });
   server.begin();
 
   addEventLog("info", "Smart Home Hub started. Web Admin ready.");
@@ -2333,6 +2399,9 @@ void setup() {
   Serial.printf("SoftAP: %s (IP: 192.168.4.1, ch=%d)\n", SmartHomeNet::AP_SSID, SmartHomeNet::WIFI_CHANNEL);
 }
 
+// ---------------------------------------------------------------------------
+// Main Loop
+// ---------------------------------------------------------------------------
 void sampleSmokeSensor(unsigned long now) {
   if (smokeSampled && now - lastSmokeSampleMs < MQ2_SAMPLE_INTERVAL_MS) {
     return;
@@ -2352,16 +2421,33 @@ void sampleSmokeSensor(unsigned long now) {
 // Main Loop
 // ---------------------------------------------------------------------------
 void loop() {
-  server.handleClient();
   unsigned long now = millis();
-  updateHubWiFi(now);
 
-  // Read safety sensors. MQ-2 AO uses ADC1 so Wi-Fi can stay active.
+  // 1. Process incoming ESP-NOW camera events
+  IncomingCamPacket item;
+  while (popCamPacket(item)) {
+    if (GateSecurity::authenticateCamera(item.pkt, item.srcMac)) {
+      handleCamEvent(item, millis());
+      GateSecurity::acknowledgeCamera(item.pkt);
+    }
+  }
+  if (GateSecurity::poll(now)) {
+    camAlarmUntilMs = now + g_cfg.camAlarmMs;
+    startSiren(now);
+    addEventLog("danger", "Hub enclosure opened. Automated entry locked.");
+  }
+
+  if (const char *networkAlert = GateSecurity::takeNetworkAlert()) addEventLog("warning", networkAlert);
+
+  // 2. Service WebServer requests
+  server.handleClient();
+
+  // 3. Read digital safety sensors (DO on GPIO34 and GPIO35)
   lastFlameDigital = digitalRead(FIRE_SENSOR_PIN);
+  sampleSmokeSensor(now);
   lastMotionDetected = (digitalRead(PIR_SENSOR_PIN) == HIGH);
 
   lastFireDetected = g_cfg.fireActiveLow ? (lastFlameDigital == LOW) : (lastFlameDigital == HIGH);
-  sampleSmokeSensor(now);
 
   // 4. Update non-blocking ultrasonic sensor
   updateUltrasonicSensor(now);
@@ -2389,8 +2475,7 @@ void loop() {
     }
   }
 
-  // 4c. RFID card reader — controls main car gate (Servos 1 & 2 to 160°).
-  // Poll during the servo ramp so access events are handled immediately.
+  // 4c. RFID card reader — controls main car gate (Servos 1 & 2 to 160°)
   if (rfidOnline && rfid.PICC_IsNewCardPresent()) {
     if (rfid.PICC_ReadCardSerial()) {
       String uid;
@@ -2403,11 +2488,13 @@ void loop() {
       lastRfidUid = uid;
 
       if (uid == ACCEPTED_RFID_UID) {
+        plateGateUntilMs = now + g_cfg.gateHoldMs;
         setGateOpen(true);
         if (shouldLog) {
           lastRfidPrintMs = now;
           Serial.print("[RFID] Card UID: ");
           Serial.println(uid);
+          if (g_cfg.voiceSpokenEnabled) speakSentence(VOICE_SENT_ACCESS_GRANTED);
           char msg[72];
           snprintf(msg, sizeof(msg), "RFID Authorized [%s] -> Car Gate opened", uid.c_str());
           addEventLog("success", msg);
@@ -2417,7 +2504,7 @@ void loop() {
         lastRfidPrintMs = now;
         Serial.print("[RFID] Card UID: ");
         Serial.println(uid);
-        rfidAlarmUntilMs = now + g_cfg.camAlarmMs;
+        camAlarmUntilMs = now + g_cfg.camAlarmMs;
         startSiren(now);
         if (g_cfg.voiceSpokenEnabled) speakSentence(VOICE_SENT_ACCESS_DENIED);
         char msg[72];
@@ -2444,10 +2531,6 @@ void loop() {
       camAlarmUntilMs = 0;
     }
   }
-  if (rfidAlarmUntilMs != 0 && static_cast<long>(rfidAlarmUntilMs - now) <= 0) {
-    rfidAlarmUntilMs = 0;
-  }
-  camAlarmActive = camAlarmActive || rfidAlarmUntilMs != 0;
 
   // 6. Evaluate siren test timeout
   bool sirenTestActive = false;
@@ -2502,7 +2585,7 @@ void loop() {
     char timePrintBuf[16];
     strftime(timePrintBuf, sizeof(timePrintBuf), "%H:%M:%S", &printTm);
 
-    Serial.printf("[%s] Sensors: Flame=DO:%d (%s|%s) | Smoke=AO:%d mV (%s|%s) | PIR=%s (Guard:%s) | Ultra=%s | Light=%s | Alarm=%s | Gate=%s | Door=%s\n",
+    Serial.printf("[%s] Sensors: Flame=DO:%d (%s|%s) | Smoke=%d mV (%s|%s) | PIR=%s (Guard:%s) | Ultra=%s | Light=%s | Alarm=%s | Gate=%s | Door=%s\n",
                   timePrintBuf,
                   lastFlameDigital, lastFireDetected ? "FIRE!" : "ok", g_cfg.fireTriggersSiren ? "armed" : "ignored",
                   lastSmokeMv, lastSmokeDetected ? "SMOKE!" : "ok", g_cfg.smokeTriggersSiren ? "armed" : "ignored",

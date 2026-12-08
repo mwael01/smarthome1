@@ -1,6 +1,9 @@
 """Framed JPEG protocol shared by native USB, CH340 UART and the face bridge."""
 
 from dataclasses import dataclass
+import hashlib
+import hmac
+import secrets
 import struct
 import time
 import zlib
@@ -33,7 +36,10 @@ class Frame:
 
 
 class FrameParser:
-    def __init__(self):
+    def __init__(self, key=None, nonce=None):
+        self.key = key
+        self.nonce = nonce
+        self.last_sequence = None
         self.buffer = bytearray()
         self.damaged = 0
 
@@ -54,11 +60,20 @@ class FrameParser:
                 self.damaged += 1
                 continue
 
-            end = HEADER.size + size
+            jpeg_end = HEADER.size + size
+            end = jpeg_end + (32 if self.key else 0)
             if len(self.buffer) >= end:
-                jpeg = bytes(self.buffer[HEADER.size:end])
+                jpeg = bytes(self.buffer[HEADER.size:jpeg_end])
                 if (jpeg.startswith(b"\xff\xd8") and jpeg.endswith(b"\xff\xd9")
                         and zlib.crc32(jpeg, zlib.crc32(self.buffer[:HEADER.size - 4])) == checksum):
+                    if self.key:
+                        tag = hmac.new(self.key, self.nonce + self.buffer[:jpeg_end], hashlib.sha256).digest()
+                        advance = (sequence - self.last_sequence) & UINT32_MASK if self.last_sequence is not None else 1
+                        if not hmac.compare_digest(tag, self.buffer[jpeg_end:end]) or not 0 < advance < (1 << 31):
+                            del self.buffer[:end]
+                            self.damaged += 1
+                            continue
+                        self.last_sequence = sequence
                     del self.buffer[:end]
                     yield Frame(sequence, capture_us, dimensions, jpeg)
                     continue
@@ -109,7 +124,11 @@ def iter_serial_frames(port, resolution, quality, stop, timeout, parser, *, ligh
                 raise TimeoutError(f"No {width}×{height} frames for {timeout:g}s on {port.port}")
             # Renew START because a firmware profile can turn on the light by default.
             if now >= next_command:
-                port.write(command)
+                if parser.key:
+                    parser.nonce = secrets.token_bytes(16)
+                    port.write(b"\nAUTH " + parser.nonce.hex().encode("ascii") + b"\n" + command)
+                else:
+                    port.write(command)
                 next_command = now + 1.0
 
             chunk = port.read(min(port.in_waiting or 1, READ_SIZE))
@@ -125,16 +144,18 @@ def iter_serial_frames(port, resolution, quality, stop, timeout, parser, *, ligh
 
 
 class SerialCamera:
-    def __init__(self, port, baud, resolution, quality, light=None):
+    def __init__(self, port, baud, resolution, quality, light=None, frame_key=None):
         self.port = port
         self.baud = baud
         self.resolution = resolution
         self.quality = quality
         self.light = light
+        self.frame_key = frame_key
         self.description = f"{port} ({baud} baud)"
 
     def iter_jpegs(self, *, stop):
         with open_camera_port(self.port, uart=True, baud=self.baud) as port:
-            for frame in iter_serial_frames(port, self.resolution, self.quality, stop, 5, FrameParser(),
+            parser = FrameParser(self.frame_key)
+            for frame in iter_serial_frames(port, self.resolution, self.quality, stop, 5, parser,
                                             light=self.light):
                 yield frame.jpeg

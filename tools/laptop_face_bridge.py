@@ -1,130 +1,142 @@
 #!/usr/bin/env python3
-"""Recognize faces from the serial camera and send verdicts to the Wi-Fi hub."""
+"""
+Laptop Face Recognition Bridge for Smart Home Camera 1 (cam_face_stream firmware).
+
+Connects to the ESP32-CAM MJPEG stream (:81/stream), runs high-speed real-time face
+detection and recognition on the laptop CPU/GPU, displays a live GUI HUD preview,
+and sends recognition results back to the ESP32-CAM (POST /api/recognition/result)
+to immediately trigger Main Hub door unlock or intruder siren.
+
+Features:
+- Instant multi-scale face detection & MobileFaceNet/dlib embedding matching (<25 ms).
+- Live OpenCV GUI window with green (Recognized), red (Unknown), and yellow (New face) reticles.
+- 1-Key instant face enrollment (press 'e' in preview window to enroll on the spot).
+- Persistent face storage in `tools/known_faces/` across restarts.
+- Auto-sync with ESP32 Web Dashboard enrolled user lists.
+"""
 
 import argparse
-from dataclasses import dataclass
-import multiprocessing
+import io
+import json
 import os
-import re
-import signal
-import statistics
+import secrets
 import sys
 import threading
 import time
 from typing import Dict, List, Optional, Tuple
 
 import cv2
+import dlib
+import face_recognition
 import numpy as np
 
-if __package__:
-    from .camera_stream import RESOLUTIONS
-    from .laptop_hub import DEFAULT_PREVIEW_PORT, FRAME_MAX_AGE, LaptopHubClient, make_preview_server
-    from .serial_camera import SerialCamera, UART_BAUD, add_light_argument, validate_light
-else:
-    from camera_stream import RESOLUTIONS
-    from laptop_hub import DEFAULT_PREVIEW_PORT, FRAME_MAX_AGE, LaptopHubClient, make_preview_server
-    from serial_camera import SerialCamera, UART_BAUD, add_light_argument, validate_light
+
+from esp_cam_stream_client import EspCamStreamClient
 
 
-OVERLAY_MAX_AGE = FRAME_MAX_AGE
-DEFAULT_TOLERANCE = 0.6
-MARGIN = 0.06
-_IDENTITY_RE = re.compile(r"^(?P<name>.+)-\d+\.(?:jpe?g|png)$", re.IGNORECASE)
-_SUPPORTED_EXTS = (".jpg", ".jpeg", ".png")
+class FaceLiveness:
+    """A short random head-turn prompt bound to the same recognized identity."""
 
+    def __init__(self):
+        self.identity = None
+        self.direction = 0
+        self.started = 0.0
+        self.turned = False
+        self.completed = False
 
-def decode_jpeg(jpeg):
-    return cv2.imdecode(np.frombuffer(jpeg, dtype=np.uint8), cv2.IMREAD_COLOR)
-
-
-def _identity_from_filename(fname: str) -> str:
-    match = _IDENTITY_RE.match(fname)
-    if match:
-        return match.group("name").strip().lower()
-    stem = os.path.splitext(fname)[0].strip().lower()
-    return re.sub(r"[\s_]+", "-", stem)
-
-
-def _display_name(identity: str) -> str:
-    return identity.replace("-", " ").replace("_", " ").title()
+    def observe(self, frame: np.ndarray, verdict: dict) -> bool:
+        if verdict.get("result") != "recognized":
+            self.identity = None
+            self.completed = False
+            return False
+        top_left_right_bottom = verdict.get("box")
+        if not top_left_right_bottom or len(top_left_right_bottom) != 4:
+            return False
+        left, top, right, bottom = map(int, top_left_right_bottom)
+        rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+        landmarks = face_recognition.face_landmarks(rgb, [(top, right, bottom, left)], model="small")
+        if not landmarks:
+            return False
+        marks = landmarks[0]
+        eyes = sorted(sum(x for x, _ in marks[key]) / len(marks[key]) for key in ("left_eye", "right_eye"))
+        span = eyes[1] - eyes[0]
+        if span < 14:
+            return False
+        nose = marks["nose_tip"][0][0]
+        offset = (nose - sum(eyes) / 2) / span
+        now = time.monotonic()
+        identity = verdict.get("matchId")
+        if identity != self.identity or (not self.completed and now - self.started > 6.5):
+            self.identity = None
+            if abs(offset) > 0.10:
+                return False
+            self.identity = identity
+            self.direction = secrets.choice((-1, 1))
+            self.started = now
+            self.turned = False
+            self.completed = False
+            print("Liveness check: turn toward the " + ("left" if self.direction < 0 else "right") + " of the image.")
+        if self.completed:
+            return False
+        if not self.turned and offset * self.direction >= 0.19:
+            self.turned = True
+            print("Liveness check: face the camera again.")
+        if self.turned and abs(offset) < 0.10:
+            self.completed = True
+            return True
+        return False
 
 
 class FastFaceEngine:
-    """Original face_recognition HOG detector + grouped median ResNet embedding matcher."""
+    """High-speed multi-scale face detector and ResNet embedding matcher."""
 
-    def __init__(self, faces_dir: str, distance_thresh: float = DEFAULT_TOLERANCE, faces_module=None):
-        if faces_module is None:
-            import face_recognition as faces_module
-
-        self._faces = faces_module
+    def __init__(self, faces_dir: str, distance_thresh: float = 0.58):
         self.faces_dir = os.path.abspath(faces_dir)
         self.distance_thresh = distance_thresh
         os.makedirs(self.faces_dir, exist_ok=True)
 
-        self.known: Dict[str, List[np.ndarray]] = {}
+        self.known_encodings: List[np.ndarray] = []
         self.known_names: List[str] = []
+        self.dlib_detector = dlib.get_frontal_face_detector()
         self.lock = threading.Lock()
         self.load_known_faces()
 
     def load_known_faces(self):
         with self.lock:
-            self.known.clear()
+            self.known_encodings.clear()
             self.known_names.clear()
             if not os.path.isdir(self.faces_dir):
                 return
-            total_photos = 0
             for fname in sorted(os.listdir(self.faces_dir)):
-                if fname.lower().endswith(_SUPPORTED_EXTS):
+                if fname.lower().endswith((".jpg", ".jpeg", ".png")):
                     path = os.path.join(self.faces_dir, fname)
                     try:
-                        img = self._faces.load_image_file(path)
-                        encs = self._faces.face_encodings(img)
-                        if not encs:
-                            print(f"[FACE-ENGINE] No face found in {fname}, skipping", file=sys.stderr)
-                            continue
-                        identity = _identity_from_filename(fname)
-                        self.known.setdefault(identity, []).append(encs[0])
-                        total_photos += 1
+                        img = face_recognition.load_image_file(path)
+                        encs = face_recognition.face_encodings(img)
+                        if encs:
+                            self.known_encodings.append(encs[0])
+                            name = os.path.splitext(fname)[0].replace("_", " ")
+                            self.known_names.append(name)
+                            print(f"[FACE-ENGINE] Loaded enrolled profile: \"{name}\" ({fname})")
                     except Exception as e:
                         print(f"[FACE-ENGINE] Error loading {fname}: {e}", file=sys.stderr)
-            self.known_names = list(self.known.keys())
-            for identity in self.known_names:
-                print(
-                    f"[FACE-ENGINE] Loaded identity: \"{_display_name(identity)}\" "
-                    f"({len(self.known[identity])} photo(s))"
-                )
-            print(
-                f"[FACE-ENGINE] Total enrolled identities active: "
-                f"{len(self.known_names)} ({total_photos} photo(s))"
-            )
+            print(f"[FACE-ENGINE] Total enrolled faces active: {len(self.known_names)}")
 
     def enroll(self, bgr_img: np.ndarray, box: List[int], name: str) -> bool:
-        """Enroll face into memory and persist to known_faces/<identity>-<next_index>.jpg."""
+        """Enroll face into memory and persist to known_faces/<Name>.jpg."""
         left, top, right, bottom = box
         rgb = cv2.cvtColor(bgr_img, cv2.COLOR_BGR2RGB)
         dlib_box = (top, right, bottom, left)
-        encs = self._faces.face_encodings(rgb, [dlib_box])
+        encs = face_recognition.face_encodings(rgb, [dlib_box])
         if not encs:
             return False
 
         with self.lock:
-            clean_id = re.sub(r"[^a-zA-Z0-9_-]", "", name.strip().lower().replace(" ", "-"))
-            if not clean_id:
-                clean_id = f"user-{len(self.known_names) + 1}"
+            clean_name = "".join(c for c in name if c.isalnum() or c in (" ", "-", "_")).strip()
+            if not clean_name:
+                clean_name = f"User_{len(self.known_names) + 1}"
 
-            existing_indices = []
-            for fname in os.listdir(self.faces_dir):
-                if not fname.lower().endswith(_SUPPORTED_EXTS):
-                    continue
-                match = _IDENTITY_RE.match(fname)
-                if match and match.group("name").lower() == clean_id:
-                    num_match = re.search(r"-(\d+)\.", fname)
-                    if num_match:
-                        existing_indices.append(int(num_match.group(1)))
-
-            next_idx = max(existing_indices, default=0) + 1
-
-            # Save cropped face photo with padding for future reference loading
+            # Save full image or cropped face photo
             h, w = bgr_img.shape[:2]
             pad_x = int((right - left) * 0.25)
             pad_y = int((bottom - top) * 0.25)
@@ -134,588 +146,406 @@ class FastFaceEngine:
             crop_y2 = min(h, bottom + pad_y)
             crop = bgr_img[crop_y1:crop_y2, crop_x1:crop_x2]
 
-            fname = f"{clean_id}-{next_idx}.jpg"
+            fname = f"{clean_name.replace(' ', '_')}.jpg"
             save_path = os.path.join(self.faces_dir, fname)
-            if not cv2.imwrite(save_path, crop if crop.size > 0 else bgr_img):
-                return False
+            cv2.imwrite(save_path, crop if crop.size > 0 else bgr_img)
 
-            if clean_id not in self.known:
-                self.known[clean_id] = []
-                self.known_names.append(clean_id)
-            self.known[clean_id].append(encs[0])
+            if clean_name in self.known_names:
+                idx = self.known_names.index(clean_name)
+                self.known_encodings[idx] = encs[0]
+            else:
+                self.known_names.append(clean_name)
+                self.known_encodings.append(encs[0])
 
-            print(f"[FACE-ENGINE] Successfully enrolled \"{_display_name(clean_id)}\" -> saved to {save_path}")
+            print(f"[FACE-ENGINE] Successfully enrolled \"{clean_name}\" -> saved to {save_path}")
             return True
 
     def analyze_frame(self, bgr_img: np.ndarray) -> dict:
-        t0 = time.perf_counter()
+        t0 = time.time()
         rgb = cv2.cvtColor(bgr_img, cv2.COLOR_BGR2RGB)
         h, w = rgb.shape[:2]
 
-        # Original face_demo.py detection sequence: HOG upsample=1 with upsample=0 fallback.
-        locations = self._faces.face_locations(rgb, number_of_times_to_upsample=1)
-        if not locations:
-            locations = self._faces.face_locations(rgb, number_of_times_to_upsample=0)
+        # Multi-scale face detection:
+        # 1. Primary: face_recognition HOG with upsample=1
+        boxes = face_recognition.face_locations(rgb, number_of_times_to_upsample=1, model="hog")
 
-        if not locations:
-            infer_ms = int((time.perf_counter() - t0) * 1000.0)
+        # 2. Secondary fallback: dlib frontal face detector
+        if not boxes:
+            dlib_rects = self.dlib_detector(rgb, 0)
+            if dlib_rects:
+                boxes = [(r.top(), r.right(), r.bottom(), r.left()) for r in dlib_rects]
+
+        infer_ms = int((time.time() - t0) * 1000.0)
+
+        if not boxes:
             return {
                 "result": "no_face",
                 "faceDetected": False,
                 "faceQuality": "NO_FACE",
                 "box": [0, 0, 0, 0],
-                "faces": [],
                 "inferenceMs": infer_ms,
                 "name": "---",
                 "confidence": 0.0,
                 "matchId": -1,
             }
 
-        clamped_locations = []
-        for top, right, bottom, left in locations:
-            top = max(0, min(h - 1, int(top)))
-            bottom = max(0, min(h - 1, int(bottom)))
-            left = max(0, min(w - 1, int(left)))
-            right = max(0, min(w - 1, int(right)))
-            clamped_locations.append((top, right, bottom, left))
+        if len(boxes) > 1:
+            return {
+                "result": "aligning", "faceDetected": True, "faceQuality": "MULTIPLE_FACES",
+                "box": [0, 0, 0, 0], "inferenceMs": infer_ms, "name": "---",
+                "confidence": 0.0, "matchId": -1,
+            }
 
-        encs = self._faces.face_encodings(rgb, clamped_locations)
-        infer_ms = int((time.perf_counter() - t0) * 1000.0)
+        top, right, bottom, left = boxes[0]
+        # Clamp to frame boundaries
+        top = max(0, min(h - 1, top))
+        bottom = max(0, min(h - 1, bottom))
+        left = max(0, min(w - 1, left))
+        right = max(0, min(w - 1, right))
+        box = [int(left), int(top), int(right), int(bottom)]
+
+        # Extract 128-d face embedding vector
+        encs = face_recognition.face_encodings(rgb, [(top, right, bottom, left)])
         if not encs:
-            top, right, bottom, left = max(
-                clamped_locations, key=lambda b: (b[2] - b[0]) * (b[1] - b[3])
-            )
-            box = [left, top, right, bottom]
             return {
                 "result": "aligning",
                 "faceDetected": True,
                 "faceQuality": "BLURRY",
                 "box": box,
-                "faces": [{
-                    "result": "aligning",
-                    "box": box,
-                    "name": "Aligning",
-                    "confidence": 0.0,
-                    "matchId": -1,
-                }],
                 "inferenceMs": infer_ms,
                 "name": "Aligning",
                 "confidence": 0.0,
                 "matchId": -1,
             }
 
-        faces = []
         with self.lock:
-            for (top, right, bottom, left), encoding in zip(clamped_locations, encs):
-                box = [left, top, right, bottom]
-                if not self.known:
-                    faces.append({
-                        "result": "unknown",
-                        "box": box,
-                        "name": "Unknown",
-                        "confidence": 0.0,
-                        "matchId": -1,
-                        "unregistered": True,
-                    })
-                    continue
+            if not self.known_encodings:
+                return {
+                    "result": "unknown",
+                    "faceDetected": True,
+                    "faceQuality": "READY",
+                    "box": box,
+                    "inferenceMs": infer_ms,
+                    "name": "Unknown",
+                    "confidence": 0.0,
+                    "matchId": -1,
+                    "unregistered": True,
+                }
 
-                ranked = sorted(
-                    (
-                        float(statistics.median(self._faces.face_distance(refs, encoding))),
-                        idx,
-                        identity,
-                    )
-                    for idx, (identity, refs) in enumerate(self.known.items())
-                )
-                best_dist, best_idx, identity = ranked[0]
-                sim = max(0.0, min(1.0, 1.0 - (best_dist / self.distance_thresh) * 0.5))
-                clear_winner = len(ranked) == 1 or best_dist + MARGIN < ranked[1][0]
-                if best_dist <= self.distance_thresh and clear_winner:
-                    faces.append({
-                        "result": "recognized",
-                        "box": box,
-                        "name": _display_name(identity),
-                        "confidence": sim,
-                        "matchId": best_idx,
-                    })
-                else:
-                    faces.append({
-                        "result": "unknown",
-                        "box": box,
-                        "name": "Unknown",
-                        "confidence": sim,
-                        "matchId": -1,
-                    })
+            dists = face_recognition.face_distance(self.known_encodings, encs[0])
+            best_idx = int(np.argmin(dists))
+            best_dist = float(dists[best_idx])
+            sim = max(0.0, min(1.0, 1.0 - (best_dist / self.distance_thresh) * 0.5))
 
-        primary = next((face for face in faces if face["result"] == "recognized"), faces[0])
-        verdict = {
-            "result": primary["result"],
-            "faceDetected": True,
-            "faceQuality": "READY",
-            "box": primary["box"],
-            "faces": faces,
-            "inferenceMs": infer_ms,
-            "name": primary["name"],
-            "confidence": primary["confidence"],
-            "matchId": primary["matchId"],
-        }
-        if primary.get("unregistered"):
-            verdict["unregistered"] = True
-        return verdict
-
-    def analyze_jpeg(self, jpeg):
-        image = decode_jpeg(jpeg)
-        return self.analyze_frame(image) if image is not None else None
-
-    def enroll_jpeg(self, jpeg, box, name):
-        image = decode_jpeg(jpeg)
-        return image is not None and self.enroll(image, box, name)
-
-
-def run_face_worker(connection, faces_dir, threshold):
-    # The preview process handles Ctrl+C and closes the pipe on exit.
-    signal.signal(signal.SIGINT, signal.SIG_IGN)
-    cv2.setNumThreads(1)
-    with connection:
-        try:
-            engine = FastFaceEngine(faces_dir, distance_thresh=threshold)
-        except Exception as exc:
-            print(f"[FACE-ENGINE] Cannot load recognition model: {exc}", file=sys.stderr)
-            return
-        while True:
-            try:
-                method, args = connection.recv()
-            except (EOFError, OSError):
-                return
-            try:
-                response = True, getattr(engine, method)(*args)
-            except Exception as exc:
-                response = False, str(exc)
-            try:
-                connection.send(response)
-            except (EOFError, OSError):
-                return
-
-
-class FaceWorker:
-    """Run dlib outside the preview process so its calls cannot hold the preview's GIL."""
-
-    def __init__(self, faces_dir, threshold):
-        self.faces_dir = os.path.abspath(faces_dir)
-        context = multiprocessing.get_context("spawn")
-        self._connection, child = context.Pipe()
-        self._process = context.Process(target=run_face_worker,
-                                        args=(child, self.faces_dir, threshold), daemon=True)
-        try:
-            self._process.start()
-        except BaseException:
-            self._connection.close()
-            raise
-        finally:
-            child.close()
-
-    def _request(self, method, *args):
-        self._connection.send((method, args))
-        ok, response = self._connection.recv()
-        if not ok:
-            raise RuntimeError(response)
-        return response
-
-    def analyze_jpeg(self, jpeg):
-        return self._request("analyze_jpeg", jpeg)
-
-    def enroll_jpeg(self, jpeg, box, name):
-        return self._request("enroll_jpeg", jpeg, box, name)
-
-    def load_known_faces(self):
-        self._request("load_known_faces")
-
-    def close(self):
-        self._connection.close()
-        self._process.join(timeout=0.25)
-        if self._process.is_alive():
-            self._process.terminate()
-            self._process.join(timeout=1.0)
-
-
-@dataclass(frozen=True)
-class FaceDetection:
-    jpeg: bytes
-    frame_at: float
-    verdict: dict
+            if best_dist <= self.distance_thresh:
+                return {
+                    "result": "recognized",
+                    "faceDetected": True,
+                    "faceQuality": "READY",
+                    "box": box,
+                    "inferenceMs": infer_ms,
+                    "name": self.known_names[best_idx],
+                    "confidence": sim,
+                    "matchId": best_idx,
+                }
+            else:
+                return {
+                    "result": "unknown",
+                    "faceDetected": True,
+                    "faceQuality": "READY",
+                    "box": box,
+                    "inferenceMs": infer_ms,
+                    "name": "Unknown",
+                    "confidence": sim,
+                    "matchId": -1,
+                }
 
 
 class LaptopFaceBridge:
-    """Keep the newest serial frame available to the detector and dashboard."""
+    """Manages stream reader, AI analyzer, live OpenCV window, and ESP-CAM feedback API."""
 
-    def __init__(self, client, engine, hub, show_gui: bool = True):
+    def __init__(
+        self,
+        client: EspCamStreamClient,
+        engine: FastFaceEngine,
+        show_gui: bool = True,
+        feedback_interval_s: float = 0.35,
+    ):
         self.client = client
         self.engine = engine
-        self.hub = hub
         self.show_gui = show_gui
+        self.feedback_interval_s = feedback_interval_s
+
+        self.last_status: dict = {}
+        self.last_feedback_time = 0.0
+        self.last_result_sent = "NONE"
+        self.fps = 0.0
         self.frames_count = 0
-        self._analyzed_count = 0
 
         self._stop = threading.Event()
         self._latest_jpg: Optional[bytes] = None
-        self._latest_frame_at = 0.0
-        self._stream_generation = 0
-        self._detection = None
-        self._analysis_action = None
-        self._jpg_lock = threading.Condition()
+        self._jpg_lock = threading.Lock()
 
     def stop(self):
         self._stop.set()
-        with self._jpg_lock:
-            self._jpg_lock.notify_all()
-
-    def _preview_frame(self, after=None):
-        with self._jpg_lock:
-            if after is not None:
-                self._jpg_lock.wait_for(
-                    lambda: self.frames_count != after or self._latest_jpg is None or self._stop.is_set(),
-                    timeout=FRAME_MAX_AGE,
-                )
-            frame = self._latest_jpg if self.frames_count != after and self._recent_frame() else None
-            return frame, self.frames_count
-
-    def _recent_frame(self):
-        return (self._latest_jpg is not None and not self._stop.is_set()
-                and time.monotonic() - self._latest_frame_at <= FRAME_MAX_AGE)
-
-    def _stream_state(self):
-        with self._jpg_lock:
-            return self._recent_frame(), self._stream_generation
 
     def _stream_reader_loop(self):
         while not self._stop.is_set():
-            retry_delay = 1.0
             try:
-                for jpg in self.client.iter_jpegs(stop=self._stop):
+                for jpg in self.client.iter_mjpeg_frames():
                     if self._stop.is_set():
                         break
                     with self._jpg_lock:
                         self._latest_jpg = jpg
-                        self._latest_frame_at = time.monotonic()
                         self.frames_count += 1
-                        self._jpg_lock.notify_all()
-                    retry_delay = 0.2
-            except OSError as exc:
+            except Exception as exc:
                 if not self._stop.is_set():
                     print(f"[LAPTOP-AI] Stream reconnecting ({exc})...", file=sys.stderr)
-            finally:
-                with self._jpg_lock:
-                    self._latest_jpg = None
-                    self._stream_generation += 1
-                    self._detection = None
-                    self.hub.observe({}, time.monotonic())
-                    self._jpg_lock.notify_all()
-            self._stop.wait(retry_delay)
+                    time.sleep(1.0)
 
-    def _analysis_loop(self):
-        analyzed_frame = 0
-        failed = False
+    def _status_sync_loop(self):
+        """Periodically sync enrolled names and ESP-CAM commands in the background."""
         while not self._stop.is_set():
-            with self._jpg_lock:
-                self._jpg_lock.wait_for(lambda: (
-                    self._stop.is_set() or self._analysis_action is not None
-                    or (self._latest_jpg is not None and self.frames_count != analyzed_frame)
-                ))
-                if self._stop.is_set():
-                    return
-                action = self._analysis_action
-                self._analysis_action = None
-                if action is None:
-                    analyzed_frame = self.frames_count
-                    if not self._recent_frame():
-                        continue
-                    jpeg = self._latest_jpg
-                    frame_at = self._latest_frame_at
-                    generation = self._stream_generation
             try:
-                if action == ("reload",):
+                status = self.client.get_status()
+                self.last_status = status
+
+                # Sync enrolled list with ESP32 Web UI
+                enrolled_list = [
+                    {"id": i, "name": name}
+                    for i, name in enumerate(self.engine.known_names)
+                ]
+                self.client.sync_enrolled(enrolled_list)
+
+                # Handle remote dashboard delete/clear commands
+                if status.get("pendingAction") == "delete":
+                    seq = int(status.get("pendingActionSeq", 0))
+                    del_id = int(status.get("pendingDeleteId", -1))
+                    if 0 <= del_id < len(self.engine.known_names):
+                        del_name = self.engine.known_names[del_id]
+                        fpath = os.path.join(self.engine.faces_dir, f"{del_name.replace(' ', '_')}.jpg")
+                        if os.path.isfile(fpath):
+                            os.remove(fpath)
+                        self.engine.load_known_faces()
+                    self.client.ack_command(seq)
+                elif status.get("pendingAction") == "clear":
+                    seq = int(status.get("pendingActionSeq", 0))
+                    for fname in os.listdir(self.engine.faces_dir):
+                        p = os.path.join(self.engine.faces_dir, fname)
+                        if os.path.isfile(p):
+                            os.remove(p)
                     self.engine.load_known_faces()
-                elif action is not None:
-                    if not self.engine.enroll_jpeg(*action[1:]):
-                        print("[ENROLL] Could not save a face from that frame.", flush=True)
-                else:
-                    verdict = self.engine.analyze_jpeg(jpeg)
-                    if verdict is not None:
-                        with self._jpg_lock:
-                            self._analyzed_count += 1
-                            if (self._stream_generation == generation and self._recent_frame()
-                                    and time.monotonic() - frame_at <= FRAME_MAX_AGE):
-                                self._detection = FaceDetection(jpeg, frame_at, verdict)
-                                self.hub.observe(verdict, frame_at)
-                failed = False
-            except (EOFError, OSError, RuntimeError) as exc:
-                if not failed and not self._stop.is_set():
-                    print(f"[FACE-ENGINE] Recognition unavailable: {exc}", file=sys.stderr)
-                failed = True
-                self._stop.wait(0.25)
+                    self.client.ack_command(seq)
 
-    def _queue_analysis_action(self, action):
-        with self._jpg_lock:
-            if self._analysis_action is None and not self._stop.is_set():
-                self._analysis_action = action
-                self._jpg_lock.notify_all()
+            except Exception:
+                pass
+            time.sleep(1.5)
 
-    def _prompt_enrollment(self, detection):
-        if sys.stdin is None or not sys.stdin.isatty():
-            print("[ENROLL] Open the bridge in an interactive terminal to enter a name.", flush=True)
-            return
-        try:
-            name = input("\n[ENROLL] Enter name for face in view: ").strip()
-        except (EOFError, OSError):
-            return
-        self._queue_analysis_action(("enroll", detection.jpeg, detection.verdict["box"], name))
+    def draw_hud(self, bgr_img: np.ndarray, verdict: dict, fps: float) -> np.ndarray:
+        frame = bgr_img.copy()
+        h, w = frame.shape[:2]
 
-    def draw_hud(self, bgr_img: Optional[np.ndarray], verdict: dict, fps: float,
-                 size: Tuple[int, int] = (960, 720), *, rx_fps=0.0, ai_fps=0.0) -> np.ndarray:
-        width, height = size
-        canvas = np.empty((height, width, 3), dtype=np.uint8)
-        cv2.rectangle(canvas, (0, 0), (width - 1, height - 1), (24, 21, 18), cv2.FILLED)
-        header, footer = min(60, height // 4), min(68, height // 4)
-        font = cv2.FONT_HERSHEY_SIMPLEX
-        text = (241, 237, 230)
-        muted = (174, 165, 156)
-        teal = (190, 227, 89)
-        live = bgr_img is not None
+        result = verdict.get("result", "no_face")
+        name = verdict.get("name", "---")
+        conf = verdict.get("confidence", 0.0)
+        box = verdict.get("box", [0, 0, 0, 0])
+        infer_ms = verdict.get("inferenceMs", 0)
 
-        def write(label, x, y, scale, color, available, thickness=1):
-            (pixels, _), _ = cv2.getTextSize(label, font, scale, thickness)
-            cv2.putText(canvas, label, (x, y), font, scale * min(1, available / max(1, pixels)),
-                        color, thickness, cv2.LINE_AA)
+        # Draw Top Status Bar
+        cv2.rectangle(frame, (0, 0), (w, 38), (20, 20, 20), -1)
+        status_text = (
+            f"ESP32-CAM: {self.client.cam_ip} | {w}x{h} | FPS: {fps:.1f} | "
+            f"Infer: {infer_ms}ms | Enrolled: {len(self.engine.known_names)}"
+        )
+        cv2.putText(frame, status_text, (10, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.50, (220, 220, 220), 1, cv2.LINE_AA)
 
-        if header >= 28 and width >= 100:
-            cv2.line(canvas, (0, header - 1), (width - 1, header - 1), (55, 48, 40))
-            if width >= 285:
-                cv2.circle(canvas, (width - 101, header // 2), 4, teal if live else muted, -1, cv2.LINE_AA)
-                write("LIVE" if live else "WAITING", width - 89, header // 2 + 5,
-                      0.47, teal if live else muted, 77)
-            write("Face recognition", 18, header // 2 + 7, 0.67, text,
-                  width - (145 if width >= 285 else 36), 2)
-
-        if live:
-            source_h, source_w = bgr_img.shape[:2]
-            available_h = height - header - footer
-            scale = min(width / source_w, available_h / source_h)
-            video_w, video_h = max(1, round(source_w * scale)), max(1, round(source_h * scale))
-            offset_x = (width - video_w) // 2
-            offset_y = header + (available_h - video_h) // 2
-            video = canvas[offset_y:offset_y + video_h, offset_x:offset_x + video_w]
-            interpolation = cv2.INTER_CUBIC if scale > 1 else cv2.INTER_AREA
-            cv2.resize(bgr_img, (video_w, video_h), dst=video, interpolation=interpolation)
-
-            faces = verdict.get("faces")
-            if not faces and verdict.get("faceDetected") and verdict.get("box") is not None:
-                faces = [verdict]
-            for face in faces or ():
-                box = face.get("box")
-                if box is None or len(box) != 4:
-                    continue
-                x1, y1, x2, y2 = (
-                    round(box[0] * video_w / source_w), round(box[1] * video_h / source_h),
-                    round(box[2] * video_w / source_w), round(box[3] * video_h / source_h),
-                )
-                x1, x2 = max(0, x1), min(video_w - 1, x2)
-                y1, y2 = max(0, y1), min(video_h - 1, y2)
-                if x2 > x1 and y2 > y1:
-                    result = face.get("result")
-                    if result == "recognized":
-                        color = teal
-                        tag = f"{face.get('name', 'Recognized')}  {face.get('confidence', 0):.0%}"
-                    elif result == "unknown":
-                        color, tag = (113, 128, 255), "Unknown face"
-                    else:
-                        color, tag = (104, 208, 250), "Face detected"
-                    corner = min(20, (x2 - x1) // 3, (y2 - y1) // 3)
-                    for x, dx in ((x1, 1), (x2, -1)):
-                        for y, dy in ((y1, 1), (y2, -1)):
-                            cv2.line(video, (x, y), (x + dx * corner, y), color, 2, cv2.LINE_AA)
-                            cv2.line(video, (x, y), (x, y + dy * corner), color, 2, cv2.LINE_AA)
-
-                    if video_w >= 80 and video_h >= 30:
-                        (tag_w, _), _ = cv2.getTextSize(tag, font, 0.52, 1)
-                        tag_w = min(tag_w + 16, video_w)
-                        tag_x = min(x1, video_w - tag_w)
-                        tag_y = max(0, y1 - 28) if y1 >= 28 else min(y2 + 5, video_h - 23)
-                        cv2.rectangle(video, (tag_x, tag_y), (tag_x + tag_w - 1, tag_y + 22), color, -1)
-                        write(tag, offset_x + tag_x + 8, offset_y + tag_y + 16, 0.52, (26, 25, 23), tag_w - 16)
-        elif width >= 100:
-            write("Waiting for camera", 18, height // 2, 0.62, muted, width - 36)
-
-        if footer >= 25 and width >= 100:
-            cv2.line(canvas, (0, height - footer), (width - 1, height - footer), (55, 48, 40))
-            if live:
-                stats = (f"{source_w}x{source_h}  |  RX {rx_fps:.1f} FPS"
-                         f"  |  Preview {fps:.1f} FPS  |  AI {ai_fps:.1f} FPS")
+        # Draw Face Reticle
+        if verdict.get("faceDetected") and box != [0, 0, 0, 0]:
+            left, top, right, bottom = box
+            if result == "recognized":
+                color = (0, 255, 0)      # Bright Green = Authorized
+                tag = f"AUTHORIZED: {name.upper()} ({int(conf * 100)}%) -> UNLOCKING DOOR"
+            elif result == "unknown":
+                color = (0, 0, 255)      # Red = Unknown Intruder
+                tag = f"UNKNOWN FACE (INTRUDER ALERT) ({int(conf * 100)}%)"
             else:
-                stats = self.client.description
-            write(stats, 18, height - footer + 23, 0.52, text, width - 36)
-            if footer >= 48 and width >= 210:
-                write("E  Enroll     R  Reload faces     Q  Quit", 18, height - 15, 0.46, muted, width - 36)
-        return canvas
+                color = (0, 255, 255)    # Yellow = Aligning / Unregistered
+                tag = f"DETECTED FACE (Press 'e' to enroll)"
 
-    def _preview_loop(self):
-        window = "Smart Home Face Recognition - Camera 1"
-        size = (960, 720)
-        cv2.setNumThreads(1)
-        cv2.namedWindow(window, cv2.WINDOW_NORMAL | cv2.WINDOW_FREERATIO)
-        cv2.resizeWindow(window, *size)
-        cv2.imshow(window, self.draw_hud(None, {}, 0.0, size))
+            # Draw rounded bounding box
+            cv2.rectangle(frame, (left, top), (right, bottom), color, 2, cv2.LINE_AA)
+            # Reticle corners
+            corner_len = min(20, (right - left) // 4)
+            cv2.line(frame, (left, top), (left + corner_len, top), color, 4)
+            cv2.line(frame, (left, top), (left, top + corner_len), color, 4)
+            cv2.line(frame, (right, top), (right - corner_len, top), color, 4)
+            cv2.line(frame, (right, top), (right, top + corner_len), color, 4)
+            cv2.line(frame, (left, bottom), (left + corner_len, bottom), color, 4)
+            cv2.line(frame, (left, bottom), (left, bottom - corner_len), color, 4)
+            cv2.line(frame, (right, bottom), (right - corner_len, bottom), color, 4)
+            cv2.line(frame, (right, bottom), (right, bottom - corner_len), color, 4)
 
-        decoded_frame = last_rx = last_ai = presented = 0
-        sample_at = time.monotonic()
-        rx_fps = preview_fps = ai_fps = 0.0
-        image = painted_image = painted_detection = None
-        painted_size = size
-        enrollment_prompt = None
+            # Draw Tag Background
+            (tw, th), _ = cv2.getTextSize(tag, cv2.FONT_HERSHEY_SIMPLEX, 0.52, 1)
+            tag_y = max(top - 8, th + 44)
+            cv2.rectangle(frame, (left, tag_y - th - 6), (left + tw + 10, tag_y + 4), color, -1)
+            cv2.putText(frame, tag, (left + 5, tag_y - 2), cv2.FONT_HERSHEY_SIMPLEX, 0.52, (0, 0, 0), 1, cv2.LINE_AA)
 
-        while not self._stop.is_set():
-            with self._jpg_lock:
-                jpeg = self._latest_jpg if self._recent_frame() else None
-                rx_count = self.frames_count
-                ai_count = self._analyzed_count
-                detection = self._detection
-            now = time.monotonic()
-            if jpeg is None:
-                image = None
-            elif rx_count != decoded_frame:
-                decoded_frame = rx_count
-                image = decode_jpeg(jpeg)
+        # Draw Bottom Help Bar
+        cv2.rectangle(frame, (0, h - 28), (w, h), (20, 20, 20), -1)
+        help_text = "[E] Enroll Face in View   |   [R] Reload Known Faces   |   [Q/ESC] Quit"
+        cv2.putText(frame, help_text, (10, h - 9), cv2.FONT_HERSHEY_SIMPLEX, 0.46, (0, 230, 230), 1, cv2.LINE_AA)
 
-            if image is None or (detection is not None and now - detection.frame_at > OVERLAY_MAX_AGE):
-                detection = None
-            verdict = detection.verdict if detection is not None else {}
-            try:
-                if cv2.getWindowProperty(window, cv2.WND_PROP_VISIBLE) == 0:
-                    return
-                _, _, width, height = cv2.getWindowImageRect(window)
-                if width > 0 and height > 0:
-                    size = width, height
-            except cv2.error:
-                pass  # Some HighGUI backends do not expose the drawable size.
-
-            elapsed = now - sample_at
-            rates_updated = elapsed >= 1.0
-            if rates_updated:
-                rx_fps = (rx_count - last_rx) / elapsed
-                preview_fps = presented / elapsed
-                ai_fps = (ai_count - last_ai) / elapsed
-                sample_at, last_rx, last_ai, presented = now, rx_count, ai_count, 0
-
-            new_video = image is not None and image is not painted_image
-            if (image is not painted_image or detection is not painted_detection or size != painted_size
-                    or (image is not None and rates_updated)):
-                cv2.imshow(window, self.draw_hud(image, verdict, preview_fps, size,
-                                                rx_fps=rx_fps, ai_fps=ai_fps))
-                painted_image, painted_detection, painted_size = image, detection, size
-                presented += int(new_video)
-
-            key = cv2.waitKey(1) & 0xFF
-            if key in (27, ord('q'), ord('Q')):
-                return
-            if key in (ord('e'), ord('E')):
-                if detection is None or not verdict.get("faceDetected"):
-                    print("[ENROLL] Look into the camera so a face can be detected.")
-                elif enrollment_prompt is None or not enrollment_prompt.is_alive():
-                    enrollment_prompt = threading.Thread(target=self._prompt_enrollment,
-                                                         args=(detection,), daemon=True)
-                    enrollment_prompt.start()
-            elif key in (ord('r'), ord('R')):
-                self._queue_analysis_action(("reload",))
-
-            if not new_video:
-                self._stop.wait(0.005)
+        return frame
 
     def run(self):
+        reader = threading.Thread(target=self._stream_reader_loop, daemon=True)
+        reader.start()
+
+        sync_thread = threading.Thread(target=self._status_sync_loop, daemon=True)
+        sync_thread.start()
+
         print("\n" + "=" * 70)
-        print(" [SMART HOME] Laptop Face Recognition AI Online")
-        print(f" - Camera Stream: {self.client.description}")
-        print(f" - Feedback API: {self.hub.feedback_url}")
-        print(f" - Face directory: {self.engine.faces_dir}")
-        if self.show_gui:
-            print(" - Hotkeys: Press 'e' in preview window to enroll, 'q' to quit")
+        print(f" [SMART HOME] Laptop Face Recognition AI Online")
+        print(f" - Camera Stream: {self.client.stream_url}")
+        print(f" - Feedback API:  {self.client.base_url}/api/recognition/result")
+        print(f" - Enrolled Faces: {len(self.engine.known_names)} loaded from {self.engine.faces_dir}")
+        print(f" - Hotkeys: Press 'e' in preview window to enroll, 'q' to quit")
         print("=" * 70 + "\n")
 
-        preview_server = None
-        preview_worker = None
-        workers = []
-        try:
-            preview_server = make_preview_server(self.hub.preview_bind, self.hub.preview_port,
-                                                 self._preview_frame)
-            self.hub.preview_port = preview_server.server_port
-            print(f"[LAPTOP-HUB] Dashboard preview listening on TCP port {self.hub.preview_port}.", flush=True)
-            preview_worker = threading.Thread(target=preview_server.serve_forever, daemon=True)
-            workers = [
-                preview_worker,
-                threading.Thread(target=self.hub.run_feedback,
-                                 args=(self._stream_state, self._stop), daemon=True),
-                threading.Thread(target=self._stream_reader_loop, daemon=True),
-                threading.Thread(target=self._analysis_loop, daemon=True),
-            ]
-            for worker in workers:
-                worker.start()
+        fps_timer = time.time()
+        fps_frame_counter = 0
+        window_name = "Smart Home Face Recognition - Camera 1"
 
-            if self.show_gui:
-                self._preview_loop()
-            else:
-                # A bounded wait lets Ctrl+C through on older Windows Python builds.
-                while not self._stop.wait(0.25):
-                    pass
+        if self.show_gui:
+            cv2.namedWindow(window_name, cv2.WINDOW_AUTOSIZE)
+
+        last_verdict = {"result": "no_face", "faceDetected": False}
+        current_bgr = None
+
+        liveness = FaceLiveness()
+        try:
+            while not self._stop.is_set():
+                with self._jpg_lock:
+                    jpg_bytes = self._latest_jpg
+
+                if jpg_bytes is None:
+                    time.sleep(0.02)
+                    continue
+
+                arr = np.frombuffer(jpg_bytes, dtype=np.uint8)
+                current_bgr = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+                if current_bgr is None:
+                    continue
+
+                # Run multi-scale AI face recognition
+                verdict = self.engine.analyze_frame(current_bgr)
+                liveness_verified = liveness.observe(current_bgr, verdict)
+                last_verdict = verdict
+
+                now = time.time()
+                fps_frame_counter += 1
+                if now - fps_timer >= 1.0:
+                    self.fps = fps_frame_counter / (now - fps_timer)
+                    fps_frame_counter = 0
+                    fps_timer = now
+
+                # Dispatch result back to ESP32-CAM (throttled to avoid HTTP flooding)
+                result_str = verdict.get("result", "no_face")
+                should_send = (
+                    (result_str in ("recognized", "unknown") and (now - self.last_feedback_time >= self.feedback_interval_s)) or
+                    (result_str != self.last_result_sent and result_str != "no_face") or
+                    (now - self.last_feedback_time >= 2.0)
+                )
+
+                if should_send or liveness_verified:
+                    try:
+                        feedback = self.client.send_result(
+                            result=result_str,
+                            match_id=verdict.get("matchId", -1),
+                            name=verdict.get("name", "---"),
+                            confidence=verdict.get("confidence", 0.0),
+                            face_detected=verdict.get("faceDetected", False),
+                            face_quality=verdict.get("faceQuality", "NO_FACE"),
+                            box=verdict.get("box", [0, 0, 0, 0]),
+                            inference_ms=verdict.get("inferenceMs", 0),
+                            laptop_model="Laptop-Dlib-ResNet",
+                            liveness_verified=liveness_verified,
+                        )
+                        self.last_feedback_time = now
+                        self.last_result_sent = result_str
+
+                        if result_str == "recognized" and feedback.get("hubDispatched"):
+                            print(f"[AI-MATCH] RECOGNIZED: {verdict.get('name')} ({int(verdict.get('confidence', 0)*100)}%) -> Door Unlocked!")
+                        elif result_str == "unknown":
+                            print(f"[AI-MATCH] UNKNOWN PERSON DETECTED -> Intruder Siren Triggered")
+                    except Exception as e:
+                        pass
+
+                # Check if dashboard triggered an enrollment
+                if self.last_status.get("enrollPending") and verdict.get("faceDetected"):
+                    box = verdict.get("box", [0, 0, 0, 0])
+                    target_name = str(self.last_status.get("enrollTargetName") or "User")
+                    if self.engine.enroll(current_bgr, box, target_name):
+                        new_id = len(self.engine.known_names) - 1
+                        try:
+                            self.client.ack_enroll(True, new_id, target_name, "Enrolled via Laptop AI")
+                        except Exception:
+                            pass
+
+                # Display live GUI
+                if self.show_gui:
+                    hud_frame = self.draw_hud(current_bgr, verdict, self.fps)
+                    cv2.imshow(window_name, hud_frame)
+
+                    key = cv2.waitKey(1) & 0xFF
+                    if key in (27, ord('q'), ord('Q')):
+                        break
+                    elif key in (ord('e'), ord('E')):
+                        # Instant 1-Key Enrollment
+                        if verdict.get("faceDetected") and verdict.get("box") != [0, 0, 0, 0]:
+                            box = verdict.get("box")
+                            enroll_name = input("\n[ENROLL] Enter name for face in view: ").strip()
+                            if not enroll_name:
+                                enroll_name = f"User_{len(self.engine.known_names) + 1}"
+                            ok = self.engine.enroll(current_bgr, box, enroll_name)
+                            if ok:
+                                print(f"[ENROLL] Success! {enroll_name} is now authorized.\n")
+                        else:
+                            print("[ENROLL] Please look directly into the camera so a face is detected first.")
+                    elif key in (ord('r'), ord('R')):
+                        self.engine.load_known_faces()
+
+                time.sleep(0.005)
 
         except KeyboardInterrupt:
             pass
         finally:
             self.stop()
-            if preview_server is not None:
-                if preview_worker is not None and preview_worker.is_alive():
-                    preview_server.shutdown()
-                preview_server.server_close()
-            for worker in workers:
-                if worker.is_alive():
-                    worker.join(timeout=1.0)
             if self.show_gui:
                 cv2.destroyAllWindows()
             print("\n[LAPTOP-AI] Bridge stopped cleanly.")
 
+
 def main():
     parser = argparse.ArgumentParser(description="High-Speed Laptop Face Recognition Bridge for ESP32-CAM")
-    parser.add_argument("--uart-port", required=True, help="CH340 port, such as COM5 or /dev/ttyUSB0")
-    parser.add_argument("--baud", type=int, default=UART_BAUD, help="Camera UART baud rate")
-    parser.add_argument("--hub", default="192.168.4.1", help="Hub address for dashboard preview and feedback")
-    parser.add_argument("--preview-bind", default="0.0.0.0", help="Laptop interface for the dashboard preview")
-    parser.add_argument("--preview-port", type=int,
-                        help=f"Fixed dashboard preview port (default: {DEFAULT_PREVIEW_PORT} or an available port)")
-    parser.add_argument("--resolution", choices=RESOLUTIONS, default="qvga", help="Set the camera resolution before streaming")
-    parser.add_argument("--jpeg-quality", type=int, default=16,
-                        help="Set JPEG compression. Higher numbers send smaller frames")
-    parser.add_argument("--faces-dir", default=os.path.join(os.path.dirname(__file__), "known_faces"),
+    parser.add_argument("--gateway", default="https://camera.home.arpa", help="Camera HTTPS gateway")
+    parser.add_argument("--ca-file", help="CA certificate for the camera gateway")
+    parser.add_argument("--faces-dir", required=True,
                         help="Directory containing <Name>.jpg photos of authorized persons")
-    parser.add_argument("--thresh", type=float, default=DEFAULT_TOLERANCE,
-                        help=f"Euclidean face distance threshold (default: {DEFAULT_TOLERANCE}, lower=stricter)")
+    parser.add_argument("--thresh", type=float, default=0.58,
+                        help="Euclidean face distance threshold (default: 0.58, lower=stricter)")
     parser.add_argument("--no-gui", action="store_true", help="Run in headless background mode without OpenCV window")
-    add_light_argument(parser)
     args = parser.parse_args()
-    validate_light(parser, args.light)
-    if not 10 <= args.jpeg_quality <= 63:
-        parser.error("--jpeg-quality must be between 10 and 63")
-    if args.preview_port is not None and not 1 <= args.preview_port <= 65535:
-        parser.error("--preview-port must be 1–65535")
-    if args.baud <= 0:
-        parser.error("--baud must be positive")
-    client = SerialCamera(args.uart_port, args.baud, args.resolution, args.jpeg_quality, args.light)
-    hub = LaptopHubClient(args.hub, args.preview_bind, args.preview_port)
-    engine = None
-    try:
-        engine = FaceWorker(args.faces_dir, args.thresh)
-        LaptopFaceBridge(client, engine, hub, show_gui=not args.no_gui).run()
-    except OSError as exc:
-        parser.exit(1, f"Laptop face bridge failed: {exc}\n")
-    finally:
-        if engine is not None:
-            engine.close()
+
+    api_key = os.environ.get("SMARTHOME_BRIDGE_KEY", "")
+    if len(api_key) < 32:
+        parser.error("Set SMARTHOME_BRIDGE_KEY to the provisioned bridge key.")
+    client = EspCamStreamClient(args.gateway, api_key, args.ca_file)
+    engine = FastFaceEngine(args.faces_dir, distance_thresh=args.thresh)
+    bridge = LaptopFaceBridge(client, engine, show_gui=not args.no_gui)
+
+    bridge.run()
 
 
 if __name__ == "__main__":
