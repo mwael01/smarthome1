@@ -12,6 +12,16 @@ Initialize the camera NVS with the generated `uartcam.csv`. The bridge renews th
 
 ## Fresh Windows bench setup
 
+After uploading both firmware builds and writing their matching NVS images, reboot both boards normally. Run the launcher from an **administrator PowerShell** under your own Windows account. Close any serial monitor using the camera.
+
+```powershell
+PowerShell -NoProfile -ExecutionPolicy Bypass -File .\tools\start_uart_bench.ps1 -CameraPort COM8
+```
+
+Use the camera’s actual COM port. If you named the Wi-Fi adapter something other than `Wi-Fi`, add `-Wifi 'Adapter Name'`. Add `-PrivateDirectory PATH` if you provisioned outside `%LOCALAPPDATA%\SmartHome\wired-bench`. Add `-CheckOnly` to validate the private credentials and Caddy config without changing network or service settings.
+
+The launcher creates the ignored `.env` if needed, installs and connects the Wi-Fi profile, assigns `192.168.4.2`, enables the Windows NTP provider, installs a firewall rule restricted to the hub, adds the hosts entry, and starts the gateway and bridge. It checks hub reachability and waits for Caddy to return the dashboard’s HTTPS authentication challenge. Sign in at `https://smart-home.home.arpa` as `operator` using the password in the private `credentials.json`. Gateway logs go under the private provisioning directory’s `logs` folder. Press Ctrl+C to stop the bridge and gateway. The Wi-Fi IP, firewall rule, time provider, and hosts entry persist. Restore the Wi-Fi adapter’s previous IP settings before reusing that adapter on another network. [Windows WLAN commands](https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/netsh-wlan) [Windows Time Service settings](https://learn.microsoft.com/en-us/windows-server/networking/windows-time-service/Windows-Time-Service-Tools-and-Settings)
+
 Use spare boards with the actuators disconnected. These steps install standard bench firmware and replace both boards’ NVS settings. Preserve any provisioned boards and their original configuration.
 
 1. Install Caddy and check that `caddy version` runs. On the laptop, open PowerShell in this repository. Update it and install the Python tools.
