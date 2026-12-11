@@ -20,6 +20,8 @@ test('Dashboard keeps a guest QR stable across edits and reactivation', async ()
   }
 
   const requests = [];
+  let clockReady = false;
+  let clockSyncs = 0;
   const passes = [];
   const context = createContext({
     document: { getElementById: element },
@@ -27,9 +29,14 @@ test('Dashboard keeps a guest QR stable across edits and reactivation', async ()
     Option: function Option(label, value) { Object.assign(this, { label, value }); },
     async dashboardFetch(url, options) {
       if (!options) return {
-        ok: true, async json() { return { clockReady: true, passes: passes.map(pass => ({ ...pass })) }; },
+        ok: true, async json() { return { clockReady, passes: passes.map(pass => ({ ...pass })) }; },
       };
       assert.equal(options.method, 'POST');
+      if (url.startsWith('/api/time?epoch=')) {
+        clockSyncs++;
+        clockReady = true;
+        return {ok: true};
+      }
       const params = new URLSearchParams(url.split('?')[1]);
       const operation = params.get('operation');
       const id = 'stable-test-id';
@@ -53,6 +60,7 @@ test('Dashboard keeps a guest QR stable across edits and reactivation', async ()
 
   run(firmware.slice(start, end));
   await run('refreshGuestPasses()');
+  assert.equal(clockSyncs, 1);
   await run('saveGuestPass()');
   assert.equal(requests[0].seconds, '300');
   assert.equal(requests[0].mode, 'single');

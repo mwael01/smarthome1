@@ -19,7 +19,6 @@ constexpr char ChallengeDomain[] = "uart-challenge-v1";
 constexpr char MutationHeader[] = "X-Gate-Action";
 constexpr size_t PassCount = 24;
 constexpr uint32_t StorageVersion = 0x47535431;
-constexpr size_t AuditCount = 24;
 
 struct Pass {
   uint8_t id[16];
@@ -32,34 +31,17 @@ struct PassStore {
   Pass passes[PassCount];
 };
 
-struct __attribute__((packed)) AuditEntry {
-  uint64_t sequence;
-  uint64_t epoch;
-  char actor[20];
-  char action[24];
-  char detail[112];
-  uint8_t previous[32];
-  uint8_t tag[32];
-};
-
-struct AuditStore {
-  uint32_t version;
-  uint64_t sequence;
-  AuditEntry entries[AuditCount];
-};
-
 Preferences security;
-String apPassword, ntpHost;
-uint8_t adminHash[32], viewerHash[32], guestKey[32], auditKey[32];
-bool adminReady, viewerReady, guestsReady, auditReady;
+String apPassword;
+uint8_t adminHash[32], viewerHash[32], guestKey[32];
+bool adminReady, viewerReady, guestsReady;
 PassStore guestStore;
-AuditStore auditStore;
 portMUX_TYPE clockMux = portMUX_INITIALIZER_UNLOCKED;
 uint64_t clockEpoch;
 uint64_t clockTick;
 uint64_t lastClock;
 uint64_t lastClockTick;
-uint32_t blockedLoginUntil, blockedQrUntil, lastUnknown, lastQrLog;
+uint32_t blockedLoginUntil, blockedQrUntil, lastUnknown;
 uint8_t loginFailures, qrFailures, unknownCount;
 uint8_t lockdownThreshold = 5;
 bool lockdown;
@@ -67,7 +49,6 @@ int tamperPin = -1;
 bool tamperOpen;
 bool tamperRaw;
 uint32_t tamperChanged;
-const char *actor = "operator";
 WebServer *web;
 uint8_t wiredKey[32];
 uint8_t wiredNonce[16];
@@ -182,7 +163,7 @@ void listPasses() {
 void updatePass() {
   if (!dashboardAuthorized(*web, true)) return;
   const uint64_t now = trustedTime();
-  if (!guestsReady || (!now && web->arg("operation") != "revoke") || !auditReady) return sendMessage(503, "Guest passes require synchronized time and working storage.");
+  if (!guestsReady || (!now && web->arg("operation") != "revoke")) return sendMessage(503, "Guest passes require synchronized time and working storage.");
   const String action = web->arg("operation");
   if (action != "issue" && action != "edit" && action != "reactivate" && action != "revoke")
     return sendMessage(400, "Invalid pass operation.");
@@ -229,14 +210,9 @@ void updatePass() {
       return sendMessage(409, "The pass status does not allow this operation.");
   }
 
-  char updatedId[33], details[112];
+  char updatedId[33];
   GateCrypto::hex(updated.id, sizeof(updated.id), updatedId);
-  snprintf(details, sizeof(details), "%s %llu/%u/%u -> %llu/%u/%u", updatedId,
-      static_cast<unsigned long long>(pass->policy.expiry), pass->policy.repeat, pass->policy.revoked,
-      static_cast<unsigned long long>(updated.policy.expiry), updated.policy.repeat, updated.policy.revoked);
   if (!savePass(*pass, updated, now)) return sendMessage(503, "Could not save the pass.");
-  audit(actor, action.c_str(), details);
-  if (!auditReady) return sendMessage(503, "Pass state saved, but audit storage failed. Guest entry is disabled.");
   web->send(200, "text/plain", updatedId);
 }
 
@@ -277,79 +253,36 @@ void showQr() {
   web->send(200, "image/svg+xml", svg);
 }
 
-void exportAudit() {
-  if (!dashboardAuthorized(*web, true)) return;
-  web->setContentLength(CONTENT_LENGTH_UNKNOWN);
-  web->send(200, "text/plain", "");
-  // Each exported record carries its chained MAC. The offline verifier keeps its previous head.
-  const uint64_t count = min<uint64_t>(auditStore.sequence, AuditCount);
-  for (uint64_t i = auditStore.sequence - count; i < auditStore.sequence; ++i) {
-    const auto &entry = auditStore.entries[i % AuditCount];
-    char line[2 * sizeof(entry) + 2];
-    GateCrypto::hex(reinterpret_cast<const uint8_t *>(&entry), sizeof(entry), line);
-    line[sizeof(line) - 2] = '\n';
-    line[sizeof(line) - 1] = '\0';
-    web->sendContent(line);
-  }
-  web->sendContent("");
-}
-
-bool auditChainValid() {
-  const uint64_t count = min<uint64_t>(auditStore.sequence, AuditCount);
-  const uint64_t first = auditStore.sequence - count;
-  uint8_t previous[32] = {};
-  for (uint64_t cursor = first; cursor < auditStore.sequence; ++cursor) {
-    const auto &entry = auditStore.entries[cursor % AuditCount];
-    uint8_t expected[32];
-    if (entry.sequence != cursor + 1 ||
-        ((cursor != first || first == 0) && !GateCrypto::equal(entry.previous, previous, sizeof(previous))) ||
-        !GateCrypto::hmac(auditKey, sizeof(auditKey), &entry, offsetof(AuditEntry, tag), expected) ||
-        !GateCrypto::equal(entry.tag, expected, sizeof(expected))) return false;
-    memcpy(previous, entry.tag, sizeof(previous));
-  }
-  return true;
-}
-
 } // namespace
 
 void begin() {
   if (!security.begin("gate-sec", false)) return;
   wiredReady = GateCrypto::readKey(security, "uartkey", wiredKey, sizeof(wiredKey));
   apPassword = security.getString("wifi");
-  ntpHost = security.getString("ntp");
   adminReady = GateCrypto::readKey(security, "adminsha", adminHash, sizeof(adminHash));
   viewerReady = GateCrypto::readKey(security, "viewsha", viewerHash, sizeof(viewerHash));
   guestsReady = GateCrypto::readKey(security, "guest", guestKey, sizeof(guestKey));
-  auditReady = GateCrypto::readKey(security, "audit", auditKey, sizeof(auditKey));
 #ifdef LOCAL_GATE_CONFIG
   apPassword = LocalGateConfig::wifi;
   memcpy(adminHash, LocalGateConfig::admin, sizeof(adminHash));
   memcpy(viewerHash, LocalGateConfig::viewer, sizeof(viewerHash));
   memcpy(guestKey, LocalGateConfig::guest, sizeof(guestKey));
-  memcpy(auditKey, LocalGateConfig::audit, sizeof(auditKey));
   memcpy(wiredKey, LocalGateConfig::bridge, sizeof(wiredKey));
-  adminReady = viewerReady = guestsReady = auditReady = wiredReady = true;
-  // Clear pass and audit state only when the locally compiled keys change.
+  adminReady = viewerReady = guestsReady = wiredReady = true;
+  // Discard passes created with a different signing key.
   uint8_t previousKey[32];
   if (!GateCrypto::readKey(security, "buildkeys", previousKey, sizeof(previousKey)) ||
       !GateCrypto::equal(previousKey, guestKey, sizeof(previousKey))) {
-    const bool reset = (!security.isKey("passes") || security.remove("passes")) &&
-                       (!security.isKey("auditlog") || security.remove("auditlog"));
+    const bool reset = !security.isKey("passes") || security.remove("passes");
     if (!reset || security.putBytes("buildkeys", guestKey, sizeof(guestKey)) != sizeof(guestKey)) {
-      guestsReady = auditReady = false;
+      guestsReady = false;
     }
   }
 #endif
   guestStore.version = StorageVersion;
-  auditStore.version = StorageVersion;
   if (security.isKey("passes")) {
     guestsReady = GateCrypto::readKey(security, "passes", &guestStore, sizeof(guestStore)) &&
         guestStore.version == StorageVersion && guestsReady;
-  }
-  if (security.isKey("auditlog")) {
-    auditReady = GateCrypto::readKey(security, "auditlog", &auditStore, sizeof(auditStore)) &&
-        auditStore.version == StorageVersion && auditReady && auditChainValid();
-    if (!auditReady) auditStore = {};
   }
   if (!guestsReady) guestStore = {};
   lockdownThreshold = constrain(security.getUChar("lockcount", 5), 2, 20);
@@ -361,7 +294,6 @@ void begin() {
     if (tamperOpen) {
       lockdown = true;
       security.putBool("lockdown", true);
-      audit("hub", "tamper", "open at boot");
     }
   } else {
     tamperPin = -1;
@@ -369,7 +301,6 @@ void begin() {
 }
 
 String wifiPassword() { return apPassword; }
-const char *ntpServer() { return ntpHost.c_str(); }
 void clockSynchronized(uint64_t epoch) {
   if (epoch < 1704067200 || epoch > 2147483647) return;
   const uint64_t tick = esp_timer_get_time() / 1000000ULL;
@@ -386,19 +317,14 @@ void bindDashboard(WebServer &server) {
   server.on("/api/guest/passes", HTTP_GET, listPasses);
   server.on("/api/guest/passes", HTTP_POST, updatePass);
   server.on("/api/guest/qr", HTTP_GET, showQr);
-  server.on("/api/security/audit", HTTP_GET, exportAudit);
   server.on("/api/security/view", HTTP_GET, [] {
     if (dashboardAuthorized(*web, false)) web->send(204);
-  });
-  server.on("/api/security/camera", HTTP_GET, [] {
-    if (dashboardAuthorized(*web, true)) web->send(204);
   });
   server.on("/api/security/unlock", HTTP_POST, [] {
     if (!dashboardAuthorized(*web, true)) return;
     if (tamperOpen || !security.putBool("lockdown", false)) return sendMessage(409, "Restore the enclosure and retry.");
     lockdown = false;
     unknownCount = 0;
-    audit(actor, "lockdown-clear", "operator reset");
     sendMessage(200, "Automated entry restored.");
   });
 }
@@ -483,7 +409,6 @@ bool dashboardAuthorized(WebServer &server, bool operatorOnly) {
     if (authorization.length() && ++loginFailures >= 5) {
       loginFailures = 0;
       blockedLoginUntil = now + 30000;
-      audit("dashboard", "login-throttled", "repeated invalid credentials");
     }
     server.sendHeader("WWW-Authenticate", "Basic realm=\"Smart Home\", charset=\"UTF-8\"");
     server.send(401, "text/plain", "Sign in to Smart Home.");
@@ -493,39 +418,11 @@ bool dashboardAuthorized(WebServer &server, bool operatorOnly) {
     server.send(403, "text/plain", "This dashboard action is unavailable.");
     return false;
   }
-  actor = admin ? "operator" : "viewer";
   return true;
 }
 
-void audit(const char *name, const char *action, const char *details) {
-  if (!auditReady) return;
-  const auto index = auditStore.sequence % AuditCount;
-  const AuditEntry previous = auditStore.entries[index];
-  AuditEntry entry = {};
-  entry.sequence = auditStore.sequence + 1;
-  entry.epoch = trustedTime();
-  snprintf(entry.actor, sizeof(entry.actor), "%s", name);
-  snprintf(entry.action, sizeof(entry.action), "%s", action);
-  snprintf(entry.detail, sizeof(entry.detail), "%s", details);
-  if (auditStore.sequence) {
-    memcpy(entry.previous, auditStore.entries[(auditStore.sequence - 1) % AuditCount].tag, sizeof(entry.previous));
-  }
-  if (!GateCrypto::hmac(auditKey, sizeof(auditKey), &entry, offsetof(AuditEntry, tag), entry.tag)) {
-    auditReady = false;
-    return;
-  }
-  auditStore.entries[index] = entry;
-  ++auditStore.sequence;
-  if (security.putBytes("auditlog", &auditStore, sizeof(auditStore)) != sizeof(auditStore)) {
-    --auditStore.sequence;
-    auditStore.entries[index] = previous;
-    auditReady = false;
-    Serial.println("Audit storage unavailable.");
-  }
-}
-
 bool redeem(const char *token, uint32_t nowMs) {
-  if (!guestsReady || !auditReady || lockdown || deadlinePending(nowMs, blockedQrUntil)) return false;
+  if (!guestsReady || lockdown || deadlinePending(nowMs, blockedQrUntil)) return false;
   uint8_t id[16];
   const auto now = trustedTime();
   if (!now) return false;
@@ -533,10 +430,6 @@ bool redeem(const char *token, uint32_t nowMs) {
   if (!pass || !GuestPass::accepts(pass->policy, now)) {
     if (qrFailures < 5) ++qrFailures;
     blockedQrUntil = nowMs + (250U << qrFailures);
-    if (!lastQrLog || nowMs - lastQrLog >= 15000) {
-      lastQrLog = nowMs;
-      audit("face-camera", "guest-denied", "invalid or inactive pass");
-    }
     return false;
   }
 
@@ -545,13 +438,10 @@ bool redeem(const char *token, uint32_t nowMs) {
   if (updated.policy.usesInGrant < UINT32_MAX) ++updated.policy.usesInGrant;
   if (!savePass(*pass, updated, now)) return false;
 
-  char visibleId[33];
-  GateCrypto::hex(id, sizeof(id), visibleId);
-  audit("face-camera", "guest-allowed", visibleId);
   qrFailures = 0;
   blockedQrUntil = 0;
   unknownCount = 0;
-  return auditReady;
+  return true;
 }
 
 bool lockedDown() { return lockdown; }
@@ -564,7 +454,6 @@ void unknownFace(uint32_t now) {
   if (++unknownCount >= lockdownThreshold) {
     lockdown = true;
     if (!security.putBool("lockdown", true)) Serial.println("Could not persist lockdown.");
-    audit("face-camera", "lockdown", "unknown face threshold");
   }
 }
 
@@ -580,10 +469,8 @@ bool poll(uint32_t now) {
   if (tamperOpen) {
     lockdown = true;
     if (!security.putBool("lockdown", true)) Serial.println("Could not persist lockdown.");
-    audit("hub", "tamper", "enclosure opened");
     return true;
   }
-  audit("hub", "tamper", "enclosure restored");
   return false;
 }
 

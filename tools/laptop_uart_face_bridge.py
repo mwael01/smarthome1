@@ -727,7 +727,7 @@ class LaptopFaceBridge:
             print("\n[LAPTOP-AI] Bridge stopped cleanly.")
 
 def load_bridge_settings(path: Path):
-    names = ("SMARTHOME_BRIDGE_KEY", "SMARTHOME_UART_CAMERA_KEY", "SMARTHOME_GATEWAY_CA", "SMARTHOME_FACES_DIR", "SMARTHOME_HUB_URL")
+    names = ("SMARTHOME_BRIDGE_KEY", "SMARTHOME_UART_CAMERA_KEY", "SMARTHOME_FACES_DIR", "SMARTHOME_HUB_URL")
     settings = {}
     if path.is_file():
         for line in path.read_text(encoding="utf-8-sig").splitlines():
@@ -752,8 +752,6 @@ def main():
     parser.add_argument("--uart-port", required=True, help="CH340 port, such as COM5 or /dev/ttyUSB0")
     parser.add_argument("--baud", type=int, default=UART_BAUD, help="Camera UART baud rate")
     parser.add_argument("--hub", default=settings.get("SMARTHOME_HUB_URL") or "http://192.168.4.1", help="Hub origin on the local network")
-    parser.add_argument("--ca", default=settings.get("SMARTHOME_GATEWAY_CA"),
-                        help="Gateway CA in PEM format (default: system trust store)")
     parser.add_argument("--preview-port", type=int, default=DEFAULT_PREVIEW_PORT,
                         help=f"Fixed dashboard preview port (default: {DEFAULT_PREVIEW_PORT})")
     parser.add_argument("--resolution", choices=RESOLUTIONS, default="qvga", help="Set the camera resolution before streaming")
@@ -782,7 +780,7 @@ def main():
             raise ValueError("Configure the 32-byte UART camera frame key.")
         client = SerialCamera(args.uart_port, args.baud, args.resolution, args.jpeg_quality,
                               args.light, frame_key=frame_key)
-        hub = SecureLaptopHubClient(args.hub, settings.get("SMARTHOME_BRIDGE_KEY", ""), args.ca, args.preview_port)
+        hub = SecureLaptopHubClient(args.hub, settings.get("SMARTHOME_BRIDGE_KEY", ""), args.preview_port)
     except (OSError, ValueError) as exc:
         parser.error(str(exc))
     engine = None

@@ -4,7 +4,6 @@ import errno
 import hashlib
 import hmac
 import ipaddress
-import ssl
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import secrets
@@ -115,25 +114,23 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 class SecureLaptopHubClient(LaptopHubClient):
-    def __init__(self, base_url, key_hex, ca_file, preview_port):
+    def __init__(self, base_url, key_hex, preview_port):
         super().__init__("localhost", "127.0.0.1", preview_port)
         origin = urllib.parse.urlsplit(base_url)
-        if origin.scheme not in ("http", "https") or not origin.hostname or origin.username or origin.password or origin.path not in ("", "/") or origin.query or origin.fragment:
-            raise ValueError("Use the hub origin without a path or embedded credentials.")
-        if origin.scheme == "http":
-            try:
-                address = ipaddress.IPv4Address(origin.hostname)
-            except ipaddress.AddressValueError:
-                raise ValueError("HTTP requires the hub's private IPv4 address.") from None
-            if not any(address in ipaddress.IPv4Network(network) for network in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")):
-                raise ValueError("HTTP requires the hub's private IPv4 address.")
+        if origin.scheme != "http" or not origin.hostname or origin.username or origin.password or origin.path not in ("", "/") or origin.query or origin.fragment:
+            raise ValueError("Use the hub's local HTTP origin without a path or embedded credentials.")
+        try:
+            address = ipaddress.IPv4Address(origin.hostname)
+        except ipaddress.AddressValueError:
+            raise ValueError("Use the hub's private IPv4 address.") from None
+        if address != ipaddress.IPv4Address("127.0.0.1") and not any(address in ipaddress.IPv4Network(network) for network in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")):
+            raise ValueError("Use the hub's private IPv4 address.")
         self.key = bytes.fromhex(key_hex)
         if len(self.key) != 32:
             raise ValueError("Configure the 32-byte UART bridge key.")
         self.feedback_url = base_url.rstrip("/") + "/api/uart/event"
         self.challenge_url = base_url.rstrip("/") + "/api/uart/challenge"
-        self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}),
-            urllib.request.HTTPSHandler(context=ssl.create_default_context(cafile=ca_file)), _NoRedirect())
+        self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
         self._last_guest = ""
         self._last_guest_at = 0.0
 

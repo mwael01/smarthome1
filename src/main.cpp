@@ -2,7 +2,6 @@
 #if __has_include("local_gate_config.h")
 #include "local_gate_config.h"
 #endif
-#include <esp_sntp.h>
 // Smart Home Automation, Safety & Access System (ESP32 Main Hub)
 // Features:
 // 1- Flame detection (analog flame sensor AO -> GPIO34)
@@ -389,7 +388,6 @@ struct CamNodeTelemetry {
 };
 
 CamNodeTelemetry faceCamState;
-CamNodeTelemetry plateCamState;
 
 WebServer server(80);
 
@@ -771,12 +769,6 @@ const char *eventTypeName(uint8_t ev) {
 // Camera Event Dispatcher
 // ---------------------------------------------------------------------------
 void handleCamEvent(const SmartHomeNet::CamEventPacket &pkt, unsigned long now) {
-  // The plate camera reports connectivity for bench diagnostics. RFID owns car-gate access.
-  if (pkt.source == SmartHomeNet::CAM_SOURCE_PLATE) {
-    plateCamState.seen = true;
-    plateCamState.lastSeenMs = now;
-    return;
-  }
   if (pkt.source != SmartHomeNet::CAM_SOURCE_FACE) return;
   auto *telemetry = &faceCamState;
 
@@ -824,7 +816,6 @@ void handleCamEvent(const SmartHomeNet::CamEventPacket &pkt, unsigned long now) 
   if (pkt.event == SmartHomeNet::CAM_EVENT_RECOGNIZED) {
     if (GateSecurity::lockedDown()) return;
     GateSecurity::knownFace();
-    GateSecurity::audit("face-camera", "face-allowed", "");
     camAlarmUntilMs = 0; // Cancel camera alarm on valid authorization
     if (pkt.source == SmartHomeNet::CAM_SOURCE_FACE) {
       doorOpenUntilMs = now + g_cfg.doorHoldMs;
@@ -852,7 +843,6 @@ void handleApiStatus() {
   bool camAlarmActive = (camAlarmUntilMs != 0 && static_cast<long>(camAlarmUntilMs - now) > 0);
   bool sirenTestActive = (sirenTestUntilMs != 0 && static_cast<long>(sirenTestUntilMs - now) > 0);
   bool faceOnline = faceCamState.seen && (now - faceCamState.lastSeenMs <= CAM_ONLINE_TIMEOUT_MS);
-  bool plateOnline = plateCamState.seen && (now - plateCamState.lastSeenMs <= CAM_ONLINE_TIMEOUT_MS);
 
   time_t nowClock = time(nullptr);
   struct tm ti;
@@ -927,12 +917,7 @@ void handleApiStatus() {
           ",\"ageSec\":" + String(faceCamState.seen ? ((now - faceCamState.lastSeenMs) / 1000) : 9999) +
           ",\"eventAgeSec\":" + String(faceCamState.lastEventMs > 0 ? ((now - faceCamState.lastEventMs) / 1000) : 9999) + "},";
 
-  json += "\"plateCam\":{\"online\":" + String(plateOnline ? "true" : "false") +
-          ",\"event\":\"" + String(eventTypeName(plateCamState.lastEvent)) + "\"" +
-          ",\"id\":" + String(plateCamState.lastMatchId) +
-          ",\"conf\":" + String(plateCamState.lastConfidence) +
-          ",\"label\":\"" + smartHomeJsonEscape(plateCamState.lastLabel) + "\"" +
-          ",\"ageSec\":" + String(plateCamState.seen ? ((now - plateCamState.lastSeenMs) / 1000) : 9999) + "},";
+
 
   // RFID Telemetry
   json += "\"rfid\":{";
@@ -1711,7 +1696,6 @@ void handleRoot() {
   </p>
   <p id="guestMessage" role="status"></p>
   <img id="guestQr" alt="Guest access QR code" width="270" height="270" hidden>
-  <p><a href="/api/security/audit">Export security audit</a>
     <button class="btn secondary" type="button" id="clearLockdown">Clear automated entry lockdown</button>
   </p>
 </section>
@@ -1937,7 +1921,7 @@ async function refreshStatus(){
     document.getElementById('cam1Status').textContent = d.faceCam.online ? 'ONLINE' : 'OFFLINE';
     document.getElementById('cam1Link').textContent = d.faceCam.online ? ("Online (" + d.faceCam.ageSec + "s ago)") : "Offline";
 
-    // RFID Car Gate Telemetry (Replaces plateCam)
+    // RFID car gate telemetry
     if(d.rfid){
       document.getElementById('rfidUidText').textContent = d.rfid.lastUid ? d.rfid.lastUid : "NO CARD SCANNED";
       document.getElementById('rfidAccepted').textContent = d.rfid.acceptedUid;
@@ -2060,6 +2044,7 @@ async function saveWifi(disconnect){
 const guest = id => document.getElementById(id);
 let guestPasses = [];
 let guestClockReady = false;
+let guestClockAttempted = false;
 
 function renderGuestSettings() {
   const pass = guestPasses.find(item => item.id === guest('guestSelect').value);
@@ -2084,6 +2069,12 @@ async function refreshGuestPasses(selected = guest('guestSelect').value) {
   guest('guestPanel').hidden = false;
   if (!response.ok) throw new Error(await response.text());
   const data = await response.json();
+  if (!data.clockReady && !guestClockAttempted) {
+    guestClockAttempted = true;
+    const epoch = Math.floor(Date.now() / 1000);
+    const synced = await dashboardFetch('/api/time?epoch=' + epoch, {method: 'POST'});
+    if (synced.ok) return refreshGuestPasses(selected);
+  }
   guestClockReady = data.clockReady;
   guestPasses = data.passes;
   const select = guest('guestSelect');
@@ -2278,12 +2269,6 @@ void setup() {
 
   // Network initialization
   initHubWiFi();
-  // SNTP retries while interfaces come up, including a local server on the SoftAP.
-  if (*GateSecurity::ntpServer()) {
-    sntp_set_time_sync_notification_cb([](struct timeval *tv) { GateSecurity::clockSynchronized(tv->tv_sec); });
-    configTime(0, 0, GateSecurity::ntpServer());
-  }
-
   GateSecurity::bindDashboard(server);
   GateSecurity::bindWiredCamera([](const SmartHomeNet::CamEventPacket &packet) {
     handleCamEvent(packet, millis());
@@ -2292,7 +2277,6 @@ void setup() {
   server.on("/api/status", HTTP_GET, [] { if (GateSecurity::dashboardAuthorized(server, false)) handleApiStatus(); });
   server.on("/api/control", HTTP_POST, [] {
     if (!GateSecurity::dashboardAuthorized(server, true)) return;
-    GateSecurity::audit("operator", "manual-control", server.arg("action").substring(0, 32).c_str());
     handleApiControl();
   });
   server.on("/api/config", HTTP_POST, [] { if (GateSecurity::dashboardAuthorized(server, true)) handleApiConfig(); });

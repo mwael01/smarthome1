@@ -8,10 +8,10 @@ Open PowerShell in the repository. Install PlatformIO and the bridge dependencie
 
 ```powershell
 python -m pip install platformio pyserial opencv-python face-recognition
-python .\tools\setup_gate.py
+python .\tools\setup_gate.py --upload
 ```
 
-If you have earlier provisioning files, back up your private `.env` and run `python .\tools\setup_gate.py --replace`. This rotates the Wi-Fi, dashboard, bridge, camera, audit, and QR keys. Flash both boards after rotation. Existing guest passes and audit history are reset by the hub when the keys change.
+If you have earlier provisioning files, back up your private `.env` and run `python .\tools\setup_gate.py --replace`. This rotates the Wi-Fi, dashboard, bridge, camera, and QR keys. Add `--upload` to upload both boards after rotation. Existing guest passes are reset when the signing key changes.
 
 The script creates an ignored `.env` and a private build header. Open `.env` locally to find `SMARTHOME_WIFI_PASSWORD` and `SMARTHOME_OPERATOR_PASSWORD`. Keep both files and your built binaries private.
 
@@ -19,19 +19,12 @@ The script creates an ignored `.env` and a private build header. Open `.env` loc
 
 ## 2. Upload from PowerShell
 
-Identify the ports with `python -m platformio device list`. Replace the port names if yours differ. Close serial monitors before uploading.
-
-```powershell
-python -m platformio run -e esp32dev -t upload --upload-port COM3
-python -m platformio run -e cam_face_stream_s3_standalone_uart -t upload --upload-port COM8
-```
-
-Use `cam_face_stream_s3_uart_led48` instead for the GPIO48 illumination model. A standard upload picks up the generated keys. There is no separate NVS image to write. This workflow assumes boards that still accept standard USB uploads. Boards previously configured with release security eFuses require their established recovery process.
+The setup command uploads the hub on `COM3` and the UART camera on `COM8`. Close serial monitors before uploading. Use `python -m platformio device list` to identify different ports and pass `--hub-port COMx --camera-port COMy`. Add `--led48` for the GPIO48 illumination model. If an upload fails, fix the serial or PlatformIO error and rerun `--upload` with the same ports to reuse the keys. A standard USB upload includes the generated settings. Boards previously configured with release security eFuses require their established recovery process.
 
 ## 3. Start and test
 
 1. On the hub's network, open `http://192.168.4.1`. If the hub joined your router, use the IP printed by the hub serial monitor at 115200 baud. Sign in as `operator` using the private dashboard password in `.env`.
-2. In the dashboard, click **Sync Browser Time** to set the hub clock. Repeat after a hub reboot if no trusted clock source is available.
+2. The operator dashboard sets the hub clock from the laptop when the clock is unset. If the guest-pass form still asks for time synchronization, check the laptop clock and click **Sync Browser Time**.
 3. Run the bridge below. If you use the router, add `--hub http://YOUR_HUB_IP` with the actual private IPv4 address. The bridge opens its camera preview on the laptop, and the dashboard links to the laptop's local snapshot.
 
 ```powershell

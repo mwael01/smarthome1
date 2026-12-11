@@ -2,13 +2,17 @@
 
 import hashlib
 import hmac
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
 import os
 from pathlib import Path
 import sys
 import tempfile
+import threading
 import time
 import unittest
+import urllib.error
+import urllib.request
 import zlib
 from unittest.mock import Mock, patch
 
@@ -23,11 +27,11 @@ from tools.serial_camera import HEADER, MAGIC, FrameParser
 class WiredSecurityTests(unittest.TestCase):
     def setUp(self):
         self.key = bytes(range(32))
-        self.hub = SecureLaptopHubClient('https://smart-home.home.arpa', self.key.hex(), None, 8080)
+        self.hub = SecureLaptopHubClient('http://192.168.4.1', self.key.hex(), 8080)
         self.hub._opener = Mock()
         self.token = 'SG1:' + '12' * 32
 
-    def test_short_uart_command_uses_system_trust_and_private_faces_directory(self):
+    def test_short_uart_command_uses_direct_hub_and_private_faces_directory(self):
         argv = ['laptop_face_bridge.py', '--uart-port', 'COM8', '--resolution', 'qvga']
         with tempfile.TemporaryDirectory() as app_data, patch.object(sys, 'argv', argv), \
                 patch.dict(os.environ, {'LOCALAPPDATA': app_data, 'SMARTHOME_UART_CAMERA_KEY': self.key.hex(),
@@ -36,13 +40,13 @@ class WiredSecurityTests(unittest.TestCase):
                 patch.object(laptop_uart_face_bridge, 'FaceWorker') as worker, \
                 patch.object(laptop_uart_face_bridge, 'LaptopFaceBridge') as bridge:
             laptop_uart_face_bridge.main()
-            self.assertIsNone(hub.call_args.args[2])
+            self.assertEqual(hub.call_args.args[0], "http://192.168.4.1")
             self.assertEqual(Path(worker.call_args.args[0]), Path(app_data) / 'SmartHome' / 'faces')
             self.assertEqual(bridge.call_args.args[0].port, 'COM8')
             bridge.return_value.run.assert_called_once_with()
 
     def test_guest_proof_is_bound_to_hub_challenge_and_token(self):
-        self.hub = SecureLaptopHubClient('http://192.168.4.1', self.key.hex(), None, 8080)
+        self.hub = SecureLaptopHubClient('http://192.168.4.1', self.key.hex(), 8080)
         self.hub._opener = Mock()
         nonce = '42' * 16
         self.hub._opener.open.side_effect = [io.BytesIO(nonce.encode()), io.BytesIO()]
@@ -59,6 +63,7 @@ class WiredSecurityTests(unittest.TestCase):
         now = time.monotonic()
         self.hub.observe({'result': 'recognized', 'livenessVerified': False}, now)
         self.assertIsNone(self.hub._verdict)
+
         self.hub.observe({'result': 'recognized', 'livenessVerified': True}, now)
         self.assertEqual(self.hub._verdict[1]['result'], 'recognized')
         self.hub.observe({'result': 'guest', 'token': self.token}, now)
@@ -66,6 +71,49 @@ class WiredSecurityTests(unittest.TestCase):
         self.hub._verdict = None
         self.hub.observe({'result': 'guest', 'token': self.token}, now)
         self.assertIsNone(self.hub._verdict)
+
+    def test_direct_bridge_exchange_over_loopback(self):
+        key = self.key
+        nonce = "42" * 16
+        challenge_proof = hmac.new(key, b"uart-challenge-v1", hashlib.sha256).hexdigest()
+        token = self.token
+        decisions = []
+
+        class HubFixture(BaseHTTPRequestHandler):
+            def do_GET(self):
+                authorized = self.path == "/api/uart/challenge" and hmac.compare_digest(
+                    self.headers.get("X-Gate-Bridge", ""), challenge_proof)
+                self.send_response(200 if authorized else 403)
+                self.end_headers()
+                if authorized:
+                    self.wfile.write(nonce.encode("ascii"))
+
+            def do_POST(self):
+                tag, _, payload = self.rfile.read(int(self.headers["Content-Length"])).decode("ascii").partition(":")
+                expected = hmac.new(key, f"{nonce}:{payload}".encode("ascii"), hashlib.sha256).hexdigest()
+                authorized = self.path == "/api/uart/event" and hmac.compare_digest(tag, expected)
+                if authorized:
+                    decisions.append(payload)
+                self.send_response(204 if authorized else 403)
+                self.end_headers()
+
+            def log_message(self, *_):
+                pass
+
+        with ThreadingHTTPServer(("127.0.0.1", 0), HubFixture) as server:
+            worker = threading.Thread(target=server.serve_forever)
+            worker.start()
+            try:
+                url = f"http://127.0.0.1:{server.server_port}"
+                with self.assertRaises(urllib.error.HTTPError) as denied:
+                    urllib.request.urlopen(url + "/api/uart/challenge", timeout=2)
+                self.assertEqual(denied.exception.code, 403)
+                denied.exception.close()
+                SecureLaptopHubClient(url, key.hex(), 8080)._post("guest", 1, {"token": token})
+                self.assertEqual(decisions, ["Q:" + token])
+            finally:
+                server.shutdown()
+                worker.join()
 
     def test_wired_frames_require_session_authentication_and_increasing_sequence(self):
         nonce = bytes(range(16))
