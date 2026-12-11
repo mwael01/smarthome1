@@ -1,6 +1,6 @@
 # Smart Home Automation, Vision & Safety System
 
-The ESP32-S3 camera sends JPEGs over USB-UART to the laptop bridge. The bridge validates the camera frames, checks face liveness, and decodes guest QR codes. The ESP32 hub authorizes door and RFID gate access. Caddy provides the HTTPS dashboard and authorized camera snapshots.
+The ESP32 hub runs the dashboard and gate controls directly. The ESP32-S3 camera sends authenticated JPEG frames over USB-UART. The laptop bridge checks liveness and guest QR codes and sends signed decisions to the hub.
 
 ## System architecture
 
@@ -19,7 +19,7 @@ The ESP32-S3 camera sends JPEGs over USB-UART to the laptop bridge. The bridge v
      - **Live System Clock & Time Sync**: Displays live clock (default boot time: 12:00 PM), 1-click Browser Time Sync, and manual time setter.
      - **Smart Lighting Switch**: Interactive ON/OFF/Toggle dashboard buttons with live state feedback on `GPIO21`.
      - **Voice Assistant & VU Meter**: Real-time microphone VU level bar, speech activity indicator badge, speaker status, and instant voice verification test triggers.
-     - **Live Camera Streams**: Authorized snapshots from the wired laptop bridge in the hub dashboard.
+     - **Live Camera Streams**: The laptop bridge provides a local preview.
      - **Sensors & Telemetry**: Dynamic visual gauges and alert badges for Flame (`AO`), Smoke (`MQ-2`), Motion (`PIR`), and Ultrasonic (`HC-SR04`).
      - **Manual Overrides**: Quick-action controls for Car Gate (open/close), Face Door (unlock/lock), Smart Light (toggle), and Siren Alarm (mute/test).
      - **NVS Settings & Event Log**: Save custom thresholds, PIR schedule hours, timers, and Home Wi-Fi credentials to Flash, and view the live rolling system event log.
@@ -55,4 +55,4 @@ The ESP32-S3 camera sends JPEGs over USB-UART to the laptop bridge. The bridge v
 | `cam_face_stream_s3_standalone_uart` | Wired ESP32-S3 camera |
 | `cam_face_stream_s3_uart_led48` | Wired ESP32-S3 camera with illumination on GPIO48 |
 
-Run `pio run` to build all three profiles. Follow the [UART deployment guide](UART_DEPLOYMENT.md) for provisioning, the gateway, and the laptop bridge. See the [security deployment guide](SECURITY_DEPLOYMENT.md) for closing and testing the gate safely and for the signed hub build.
+Run `pio run` to build all three profiles. Follow the [UART deployment guide](UART_DEPLOYMENT.md) for key generation, terminal uploads, and the laptop bridge. See the [gate access controls](SECURITY_DEPLOYMENT.md) for bench checks.

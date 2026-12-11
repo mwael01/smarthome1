@@ -727,7 +727,7 @@ class LaptopFaceBridge:
             print("\n[LAPTOP-AI] Bridge stopped cleanly.")
 
 def load_bridge_settings(path: Path):
-    names = ("SMARTHOME_BRIDGE_KEY", "SMARTHOME_UART_CAMERA_KEY", "SMARTHOME_GATEWAY_CA", "SMARTHOME_FACES_DIR")
+    names = ("SMARTHOME_BRIDGE_KEY", "SMARTHOME_UART_CAMERA_KEY", "SMARTHOME_GATEWAY_CA", "SMARTHOME_FACES_DIR", "SMARTHOME_HUB_URL")
     settings = {}
     if path.is_file():
         for line in path.read_text(encoding="utf-8-sig").splitlines():
@@ -751,7 +751,7 @@ def main():
     data_home = Path(os.environ.get("LOCALAPPDATA") or Path.home() / ".local" / "share")
     parser.add_argument("--uart-port", required=True, help="CH340 port, such as COM5 or /dev/ttyUSB0")
     parser.add_argument("--baud", type=int, default=UART_BAUD, help="Camera UART baud rate")
-    parser.add_argument("--hub", default="https://smart-home.home.arpa", help="HTTPS gateway origin")
+    parser.add_argument("--hub", default=settings.get("SMARTHOME_HUB_URL") or "http://192.168.4.1", help="Hub origin on the local network")
     parser.add_argument("--ca", default=settings.get("SMARTHOME_GATEWAY_CA"),
                         help="Gateway CA in PEM format (default: system trust store)")
     parser.add_argument("--preview-port", type=int, default=DEFAULT_PREVIEW_PORT,

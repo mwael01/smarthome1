@@ -1,11 +1,11 @@
 #include "gate_security.h"
 
 #include "gate_crypto.h"
-#include "camera_challenge.h"
+#if __has_include("local_gate_config.h")
+#include "local_gate_config.h"
+#endif
 #include "guest_pass_policy.h"
-#include <esp_now.h>
 #include <esp_timer.h>
-#include <freertos/queue.h>
 #include <qrcode.h>
 #include <time.h>
 
@@ -14,25 +14,12 @@ namespace {
 
 using namespace SmartHomeNet;
 
-constexpr char GatewayHeader[] = "X-Gate-Gateway";
+constexpr char BridgeHeader[] = "X-Gate-Bridge";
+constexpr char ChallengeDomain[] = "uart-challenge-v1";
 constexpr char MutationHeader[] = "X-Gate-Action";
 constexpr size_t PassCount = 24;
 constexpr uint32_t StorageVersion = 0x47535431;
 constexpr size_t AuditCount = 24;
-
-struct CameraPeer {
-  uint8_t mac[6];
-  uint8_t lmk[16];
-  uint8_t key[32];
-  bool ready;
-  bool pending;
-  CamEventPacket request;
-  uint8_t challenge[16];
-  uint32_t issuedAt;
-  uint32_t confirmedAt;
-  bool hasConfirmed;
-  uint8_t lastProofTag[32];
-};
 
 struct Pass {
   uint8_t id[16];
@@ -62,21 +49,9 @@ struct AuditStore {
 };
 
 Preferences security;
-String apPassword, gatewayKey, ntpHost;
-uint8_t adminHash[32], viewerHash[32], guestKey[32], auditKey[32], pmk[16];
-CameraPeer cameras[2];
-uint8_t gatewayMac[6];
-bool gatewayMacReady;
-struct StationEvent {
-  uint8_t mac[6];
-  bool connected;
-};
-QueueHandle_t stationEvents;
-uint8_t disconnects;
-uint32_t disconnectWindow;
-uint32_t lastStationAlert;
-const char *networkAlert;
-bool adminReady, viewerReady, guestsReady, auditReady, radioReady;
+String apPassword, ntpHost;
+uint8_t adminHash[32], viewerHash[32], guestKey[32], auditKey[32];
+bool adminReady, viewerReady, guestsReady, auditReady;
 PassStore guestStore;
 AuditStore auditStore;
 portMUX_TYPE clockMux = portMUX_INITIALIZER_UNLOCKED;
@@ -84,7 +59,7 @@ uint64_t clockEpoch;
 uint64_t clockTick;
 uint64_t lastClock;
 uint64_t lastClockTick;
-uint32_t blockedLoginUntil, blockedQrUntil, lastUnknown, lastPeerAlert, lastQrLog;
+uint32_t blockedLoginUntil, blockedQrUntil, lastUnknown, lastQrLog;
 uint8_t loginFailures, qrFailures, unknownCount;
 uint8_t lockdownThreshold = 5;
 bool lockdown;
@@ -103,11 +78,6 @@ uint32_t wiredIssued;
 
 bool deadlinePending(uint32_t now, uint32_t deadline) {
   return deadline != 0 && static_cast<int32_t>(deadline - now) > 0;
-}
-
-bool secretMatches(const String &value, const String &secret) {
-  return secret.length() > 0 && value.length() == secret.length() &&
-      GateCrypto::equal(value.c_str(), secret.c_str(), secret.length());
 }
 
 uint64_t trustedTime() {
@@ -340,26 +310,36 @@ bool auditChainValid() {
   return true;
 }
 
-bool loadCam(CameraPeer &peer, const char *macName, const char *lmkName, const char *keyName) {
-  return GateCrypto::readKey(security, macName, peer.mac, sizeof(peer.mac)) &&
-         GateCrypto::readKey(security, lmkName, peer.lmk, sizeof(peer.lmk)) &&
-         GateCrypto::readKey(security, keyName, peer.key, sizeof(peer.key));
-}
-
 } // namespace
 
 void begin() {
   if (!security.begin("gate-sec", false)) return;
-  stationEvents = xQueueCreate(12, sizeof(StationEvent));
-  gatewayMacReady = GateCrypto::readKey(security, "gwmac", gatewayMac, sizeof(gatewayMac));
   wiredReady = GateCrypto::readKey(security, "uartkey", wiredKey, sizeof(wiredKey));
   apPassword = security.getString("wifi");
   ntpHost = security.getString("ntp");
-  gatewayKey = security.getString("gateway");
   adminReady = GateCrypto::readKey(security, "adminsha", adminHash, sizeof(adminHash));
   viewerReady = GateCrypto::readKey(security, "viewsha", viewerHash, sizeof(viewerHash));
   guestsReady = GateCrypto::readKey(security, "guest", guestKey, sizeof(guestKey));
   auditReady = GateCrypto::readKey(security, "audit", auditKey, sizeof(auditKey));
+#ifdef LOCAL_GATE_CONFIG
+  apPassword = LocalGateConfig::wifi;
+  memcpy(adminHash, LocalGateConfig::admin, sizeof(adminHash));
+  memcpy(viewerHash, LocalGateConfig::viewer, sizeof(viewerHash));
+  memcpy(guestKey, LocalGateConfig::guest, sizeof(guestKey));
+  memcpy(auditKey, LocalGateConfig::audit, sizeof(auditKey));
+  memcpy(wiredKey, LocalGateConfig::bridge, sizeof(wiredKey));
+  adminReady = viewerReady = guestsReady = auditReady = wiredReady = true;
+  // Clear pass and audit state only when the locally compiled keys change.
+  uint8_t previousKey[32];
+  if (!GateCrypto::readKey(security, "buildkeys", previousKey, sizeof(previousKey)) ||
+      !GateCrypto::equal(previousKey, guestKey, sizeof(previousKey))) {
+    const bool reset = (!security.isKey("passes") || security.remove("passes")) &&
+                       (!security.isKey("auditlog") || security.remove("auditlog"));
+    if (!reset || security.putBytes("buildkeys", guestKey, sizeof(guestKey)) != sizeof(guestKey)) {
+      guestsReady = auditReady = false;
+    }
+  }
+#endif
   guestStore.version = StorageVersion;
   auditStore.version = StorageVersion;
   if (security.isKey("passes")) {
@@ -399,85 +379,9 @@ void clockSynchronized(uint64_t epoch) {
   portEXIT_CRITICAL(&clockMux);
 }
 
-bool initCameraRadio() {
-  if (!GateCrypto::readKey(security, "pmk", pmk, sizeof(pmk)) || esp_now_set_pmk(pmk) != ESP_OK)
-    return false;
-  cameras[0].ready = loadCam(cameras[0], "facemac", "facelmk", "facekey");
-  cameras[1].ready = loadCam(cameras[1], "platemac", "platelmk", "platekey");
-  for (auto &camera : cameras) {
-    if (!camera.ready) continue;
-    esp_now_peer_info_t peer = {};
-    memcpy(peer.peer_addr, camera.mac, sizeof(camera.mac));
-    memcpy(peer.lmk, camera.lmk, sizeof(camera.lmk));
-    peer.ifidx = WIFI_IF_AP;
-    peer.encrypt = true;
-    camera.ready = esp_now_add_peer(&peer) == ESP_OK;
-    radioReady |= camera.ready;
-  }
-  return radioReady;
-}
-
-void sendCameraReceipt(const CamEventPacket &packet, const CameraPeer &peer) {
-  CamEventPacket receipt = packet;
-  memset(receipt.label, 0, sizeof(receipt.label));
-  receipt.stage = EVENT_RECEIPT;
-  if (GateCrypto::sign(receipt, peer.key))
-    esp_now_send(peer.mac, reinterpret_cast<const uint8_t *>(&receipt), sizeof(receipt));
-}
-
-void acknowledgeCamera(const CamEventPacket &packet) {
-  auto &peer = cameras[packet.source == CAM_SOURCE_FACE ? 0 : 1];
-  peer.confirmedAt = millis();
-  peer.hasConfirmed = true;
-  memcpy(peer.lastProofTag, packet.tag, sizeof(peer.lastProofTag));
-  sendCameraReceipt(packet, peer);
-}
-
-bool authenticateCamera(const CamEventPacket &packet, const uint8_t mac[6]) {
-  const uint32_t now = millis();
-  const bool validSource = packet.source == CAM_SOURCE_FACE || packet.source == CAM_SOURCE_PLATE;
-  const auto index = packet.source == CAM_SOURCE_FACE ? 0 : 1;
-  auto &peer = cameras[index];
-  if (!validSource || !peer.ready || !GateCrypto::equal(mac, peer.mac, sizeof(peer.mac)) ||
-      !GateCrypto::verify(packet, peer.key)) {
-    if (now - lastPeerAlert >= 30000) {
-      lastPeerAlert = now;
-      audit("hub", "camera-rejected", "unpaired or unauthenticated");
-      networkAlert = "Unpaired or unauthenticated camera rejected.";
-    }
-    return false;
-  }
-  if (packet.event < CAM_EVENT_RECOGNIZED || packet.event > CAM_EVENT_GUEST_QR ||
-      !memchr(packet.label, 0, sizeof(packet.label))) return false;
-  if (packet.stage == CHALLENGE_REQUEST) {
-    if (peer.pending && now - peer.issuedAt < 175) return false;
-    peer.request = packet;
-    peer.issuedAt = now;
-    esp_fill_random(peer.challenge, sizeof(peer.challenge));
-    CamEventPacket reply = packet;
-    // The response identifies the request without reflecting its credential or label.
-    memset(reply.label, 0, sizeof(reply.label));
-    reply.stage = CHALLENGE_REPLY;
-    memcpy(reply.challenge, peer.challenge, sizeof(reply.challenge));
-    peer.pending = GateCrypto::sign(reply, peer.key) &&
-        esp_now_send(peer.mac, reinterpret_cast<const uint8_t *>(&reply), sizeof(reply)) == ESP_OK;
-    return false;
-  }
-  if (packet.stage != EVENT_PROOF) return false;
-  if (peer.hasConfirmed && now - peer.confirmedAt <= 2000 &&
-      GateCrypto::equal(packet.tag, peer.lastProofTag, sizeof(peer.lastProofTag))) {
-    // A lost receipt may be requested again without processing the event twice.
-    sendCameraReceipt(packet, peer);
-    return false;
-  }
-  return CameraChallenge::consume(peer.pending, peer.issuedAt, now,
-      GateCrypto::equal(&packet, &peer.request, offsetof(CamEventPacket, stage)),
-      GateCrypto::equal(packet.challenge, peer.challenge, sizeof(peer.challenge)));
-}
-
 void bindDashboard(WebServer &server) {
   web = &server;
-  static const char *headers[] = {GatewayHeader, MutationHeader};
+  static const char *headers[] = {BridgeHeader, MutationHeader};
   server.collectHeaders(headers, sizeof(headers) / sizeof(headers[0]));
   server.on("/api/guest/passes", HTTP_GET, listPasses);
   server.on("/api/guest/passes", HTTP_POST, updatePass);
@@ -499,12 +403,18 @@ void bindDashboard(WebServer &server) {
   });
 }
 
-bool wiredCameraEnabled() { return wiredReady; }
+bool challengeAuthorized() {
+  const String suppliedHex = web->header(BridgeHeader);
+  uint8_t supplied[32], expected[32];
+  return wiredReady && GateCrypto::unhex(suppliedHex.c_str(), supplied, sizeof(supplied)) &&
+      GateCrypto::hmac(wiredKey, sizeof(wiredKey), ChallengeDomain, sizeof(ChallengeDomain) - 1, expected) &&
+      GateCrypto::equal(supplied, expected, sizeof(expected));
+}
 
 void bindWiredCamera(void (*dispatch)(const CamEventPacket &)) {
   static auto receive = dispatch;
   web->on("/api/uart/challenge", HTTP_GET, [] {
-    if (!wiredReady || !secretMatches(web->header(GatewayHeader), gatewayKey)) return web->send(403);
+    if (!challengeAuthorized()) return web->send(403);
     const uint32_t now = millis();
     if (!wiredPending || now - wiredIssued > 2000) {
       esp_fill_random(wiredNonce, sizeof(wiredNonce));
@@ -517,7 +427,7 @@ void bindWiredCamera(void (*dispatch)(const CamEventPacket &)) {
     web->send(200, "text/plain", nonce);
   });
   web->on("/api/uart/event", HTTP_POST, [] {
-    if (!wiredReady || !secretMatches(web->header(GatewayHeader), gatewayKey)) return web->send(403);
+    if (!wiredReady) return web->send(403);
     const String body = web->arg("plain");
     const uint32_t now = millis();
     if (!wiredPending || now - wiredIssued > 2000 || body.length() < 67 || body.length() > 144 ||
@@ -552,8 +462,8 @@ void bindWiredCamera(void (*dispatch)(const CamEventPacket &)) {
 
 bool dashboardAuthorized(WebServer &server, bool operatorOnly) {
   server.sendHeader("Cache-Control", "no-store");
-  if (!adminReady || gatewayKey.length() < 32 || !secretMatches(server.header(GatewayHeader), gatewayKey)) {
-    server.send(403, "text/plain", "Access the dashboard through the configured HTTPS gateway.");
+  if (!adminReady) {
+    server.send(403, "text/plain", "Configure the hub dashboard credentials first.");
     return false;
   }
   const uint32_t now = millis();
@@ -658,47 +568,7 @@ void unknownFace(uint32_t now) {
   }
 }
 
-const char *takeNetworkAlert() {
-  const char *alert = networkAlert;
-  networkAlert = nullptr;
-  return alert;
-}
-
-void recordStationEvent(const uint8_t mac[6], bool connected) {
-  if (!stationEvents || !mac) return;
-  StationEvent event = {};
-  memcpy(event.mac, mac, sizeof(event.mac));
-  event.connected = connected;
-  xQueueSend(stationEvents, &event, 0);
-}
-
 bool poll(uint32_t now) {
-  StationEvent event;
-  while (stationEvents && xQueueReceive(stationEvents, &event, 0) == pdTRUE) {
-    if (event.connected) {
-      bool known = gatewayMacReady && GateCrypto::equal(event.mac, gatewayMac, sizeof(event.mac));
-      for (const auto &camera : cameras) {
-        if (camera.ready && GateCrypto::equal(event.mac, camera.mac, sizeof(event.mac))) known = true;
-      }
-      if (!known && (!lastStationAlert || now - lastStationAlert >= 15000)) {
-        char mac[13];
-        GateCrypto::hex(event.mac, sizeof(event.mac), mac);
-        audit("hub", "unknown-station", mac);
-        networkAlert = "Unexpected device joined the camera network.";
-        lastStationAlert = now;
-      }
-      continue;
-    }
-    if (!disconnectWindow || now - disconnectWindow >= 15000) {
-      disconnectWindow = now;
-      disconnects = 0;
-    }
-    if (disconnects < 6 && ++disconnects == 6) {
-      audit("hub", "wifi-disconnect-burst", "six disconnects in 15 seconds");
-      networkAlert = "Repeated Wi-Fi disconnects detected.";
-    }
-  }
-
   if (tamperPin < 0) return false;
   const bool open = digitalRead(tamperPin) == HIGH;
   if (open != tamperRaw) {

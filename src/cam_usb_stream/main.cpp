@@ -6,6 +6,9 @@
 
 #include "cam_hw.h"
 #include "gate_crypto.h"
+#if __has_include("local_gate_config.h")
+#include "local_gate_config.h"
+#endif
 
 #if !defined(CAMERA_USB_UART)
 #include <USB.h>
@@ -228,12 +231,17 @@ void readCommands() {
 }  // namespace
 
 void setup() {
+#ifdef LOCAL_GATE_CONFIG
+  memcpy(frameKey, LocalGateConfig::camera, sizeof(frameKey));
+  frameKeyReady = true;
+#else
   Preferences prefs;
   if (prefs.begin("gate-sec", true)) {
     frameKeyReady = GateCrypto::readKey(prefs, "uartframe", frameKey, sizeof(frameKey));
     prefs.end();
   }
 
+#endif
 #if defined(CAMERA_USB_UART)
   cameraPort.setTxBufferSize(4096);
   cameraPort.begin(CAMERA_USB_UART_BAUD);

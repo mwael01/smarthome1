@@ -1,68 +1,43 @@
-# Secured UART camera deployment
+# Wired camera setup
 
-The ESP32-S3 sends JPEGs over USB-UART. The laptop runs face liveness and guest QR decoding. The hub validates each signed laptop decision against a fresh challenge and applies the same guest expiration, usage, revocation, tamper, lockdown, and audit controls as the other input paths. The secured hub remains the only hub build.
+The ESP32 hub serves the dashboard directly. The ESP32-S3 camera connects to the laptop by USB-UART. Use a private demo network and keep the gate actuator disconnected for the first check.
 
-1. Build the hub with `pio run -e esp32dev`. Build the wired camera with `pio run -e cam_face_stream_s3_standalone_uart`, or use `cam_face_stream_s3_uart_led48` for the board with illumination on GPIO48.
-2. Provision the hub per `SECURITY_DEPLOYMENT.md`, using `tools/provision_gate.py --wired` with the hub and gateway MAC addresses and a reachable NTP server. Install the hub NVS image containing the dedicated `uartkey`. Copy the generated private `.env` to the repository root. It contains the gateway, laptop bridge, and UART camera keys. For boards already provisioned, import the original keys with `python tools/configure_uart_env.py PATH_TO_PRIVATE_CREDENTIALS_JSON`. This creates the local file without re-provisioning either board. Keep `.env` private. The hub uses the UART bridge for camera decisions when that key is present.
-3. Run Caddy on the laptop, using `caddy run --config Caddyfile.uart --adapter caddyfile --envfile .env`. Configure `smart-home.home.arpa` and trust the local CA as described in the deployment guide. Keep the hub's HTTP backend on the isolated device network.
-4. Install the laptop bridge dependencies, then run `python tools/laptop_face_bridge.py --uart-port COM5 --resolution qvga`. With no `--ca`, the bridge uses the system trust store. With no `--faces-dir`, Windows uses `%LOCALAPPDATA%\SmartHome\faces`. Set `SMARTHOME_GATEWAY_CA` and `SMARTHOME_FACES_DIR` in `.env`, or pass them as command-line options. Environment variables take precedence over `.env`. Keep the enrollment directory on a private, encrypted volume restricted to the operator account. The bridge preview listens on the loopback interface on port 8080. Keep Caddy's preview upstream and the bridge port in agreement.
-5. Enroll consented faces locally at the laptop. New enrollments save embeddings. Import old photos only from the private enrollment directory when a migration requires them. For entry, follow the random head turn and return to center prompt. Hold a guest QR in front of the camera until it is read. Remove it before presenting it again. The hub continues to own the access decision.
+## 1. Prepare the laptop and generate keys
 
-Initialize the camera NVS with the generated `uartcam.csv`. The bridge renews the serial nonce every second and verifies the HMAC and sequence of every JPEG before it can reach QR decoding or face recognition. The Secure Boot V2 release workflow covers the ESP32 hub. The ESP32-S3 camera still requires its own secure boot, encrypted key storage, debug lock, and signed update validation before production deployment. Bench provisioning may use a throwaway key.
-
-## Fresh Windows bench setup
-
-After uploading both firmware builds and writing their matching NVS images, reboot both boards normally. Run the launcher from an **administrator PowerShell** under your own Windows account. Close any serial monitor using the camera.
+Open PowerShell in the repository. Install PlatformIO and the bridge dependencies if they are missing.
 
 ```powershell
-PowerShell -NoProfile -ExecutionPolicy Bypass -File .\tools\start_uart_bench.ps1 -CameraPort COM8
+python -m pip install platformio pyserial opencv-python face-recognition
+python .\tools\setup_gate.py
 ```
 
-Use the camera’s actual COM port. If you named the Wi-Fi adapter something other than `Wi-Fi`, add `-Wifi 'Adapter Name'`. Add `-PrivateDirectory PATH` if you provisioned outside `%LOCALAPPDATA%\SmartHome\wired-bench`. Add `-CheckOnly` to validate the private credentials and Caddy config without changing network or service settings.
+If you have earlier provisioning files, back up your private `.env` and run `python .\tools\setup_gate.py --replace`. This rotates the Wi-Fi, dashboard, bridge, camera, audit, and QR keys. Flash both boards after rotation. Existing guest passes and audit history are reset by the hub when the keys change.
 
-The launcher creates the ignored `.env` if needed, installs and connects the Wi-Fi profile, assigns `192.168.4.2`, enables the Windows NTP provider, installs a firewall rule restricted to the hub, adds the hosts entry, and starts the gateway and bridge. It checks hub reachability and waits for Caddy to return the dashboard’s HTTPS authentication challenge. Sign in at `https://smart-home.home.arpa` as `operator` using the password in the private `credentials.json`. Gateway logs go under the private provisioning directory’s `logs` folder. Press Ctrl+C to stop the bridge and gateway. The Wi-Fi IP, firewall rule, time provider, and hosts entry persist. Restore the Wi-Fi adapter’s previous IP settings before reusing that adapter on another network. [Windows WLAN commands](https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/netsh-wlan) [Windows Time Service settings](https://learn.microsoft.com/en-us/windows-server/networking/windows-time-service/Windows-Time-Service-Tools-and-Settings)
+The script creates an ignored `.env` and a private build header. Open `.env` locally to find `SMARTHOME_WIFI_PASSWORD` and `SMARTHOME_OPERATOR_PASSWORD`. Keep both files and your built binaries private.
 
-Use spare boards with the actuators disconnected. These steps install standard bench firmware and replace both boards’ NVS settings. Preserve any provisioned boards and their original configuration.
+**For TeamViewer**, keep the laptop on the client's internet connection. If you have only one network adapter, add `--home-ssid 'YOUR_ROUTER_WIFI'` to the setup command. It prompts for the router password without echoing it. Use a trusted 2.4 GHz network that allows clients to reach each other. The hub joins that router on boot. If the laptop has Ethernet or a spare Wi-Fi adapter, keep one adapter for TeamViewer and use the other to join `SmartHome-Net`.
 
-1. Install Caddy with `winget install --id CaddyServer.Caddy --exact`. Open a fresh PowerShell window and check that `caddy version` runs. If using a downloaded executable, pass `-Caddy 'C:\path\to\caddy.exe'` to the launcher. Open the repository, update it, and install the Python tools. [WinGet install documentation](https://learn.microsoft.com/en-us/windows/package-manager/winget/install)
+## 2. Upload from PowerShell
+
+Identify the ports with `python -m platformio device list`. Replace the port names if yours differ. Close serial monitors before uploading.
 
 ```powershell
-git pull --ff-only
-python -m pip install platformio esptool==4.5.1 esp-idf-nvs-partition-gen pyserial opencv-python face-recognition
+python -m platformio run -e esp32dev -t upload --upload-port COM3
+python -m platformio run -e cam_face_stream_s3_standalone_uart -t upload --upload-port COM8
 ```
 
-2. Disable Windows random hardware addresses for `SmartHome-Net`. Run `Get-NetAdapter` to find the Wi-Fi adapter name. The example uses `Wi-Fi`. These commands generate matching board keys and install the private, ignored `.env` in the repository. The provisioning directory must be new.
+Use `cam_face_stream_s3_uart_led48` instead for the GPIO48 illumination model. A standard upload picks up the generated keys. There is no separate NVS image to write. This workflow assumes boards that still accept standard USB uploads. Boards previously configured with release security eFuses require their established recovery process.
 
-```powershell
-$Wifi = 'Wi-Fi'
-$Private = Join-Path $env:LOCALAPPDATA 'SmartHome\wired-bench'
-$GatewayMac = (Get-NetAdapter -Name $Wifi).MacAddress.Replace('-', ':')
-python .\tools\provision_gate.py --wired --out $Private --gateway-sta $GatewayMac --ntp 192.168.4.2
-python .\tools\configure_uart_env.py (Join-Path $Private 'credentials.json')
-python -m esp_idf_nvs_partition_gen generate (Join-Path $Private 'hub.csv') hub-nvs.bin 0x5000 --outdir $Private
-python -m esp_idf_nvs_partition_gen generate (Join-Path $Private 'uartcam.csv') camera-nvs.bin 0x5000 --outdir $Private
-```
+## 3. Start and test
 
-3. Use `python -m platformio device list` to identify both ports. Replace `COM7` and `COM8` below with the actual hub and camera ports. Use `cam_face_stream_s3_uart_led48` for the GPIO48 illumination model. Close any serial monitor and put the target board into ROM download mode if its programmer requires that. The standard bench profiles both place NVS at `0x9000`.
-
-```powershell
-$HubPort = 'COM7'
-$CameraPort = 'COM8'
-python -m platformio run -e esp32dev -t upload --upload-port $HubPort
-python -m esptool --chip esp32 --port $HubPort write_flash --flash_mode keep --flash_size keep --flash_freq keep 0x9000 (Join-Path $Private 'hub-nvs.bin')
-python -m platformio run -e cam_face_stream_s3_standalone_uart -t upload --upload-port $CameraPort
-python -m esptool --chip esp32s3 --port $CameraPort write_flash --flash_mode keep --flash_size keep --flash_freq keep 0x9000 (Join-Path $Private 'camera-nvs.bin')
-```
-
-4. Reboot both boards normally. Open the private `credentials.json` locally and find the `wifi` and `operator` passwords. Join `SmartHome-Net` using the Wi-Fi password. In the adapter’s IPv4 settings, set IP address `192.168.4.2`, subnet mask `255.255.255.0`, and leave gateway and DNS blank. Check the hub with `Test-NetConnection 192.168.4.1 -Port 80`. Run a synchronized NTP server at `192.168.4.2` and allow UDP 123 from `192.168.4.1`. On Windows, enable **Computer Configuration → Administrative Templates → System → Windows Time Service → Time Providers → Enable Windows NTP Server** and restart the Windows Time service if using that provider. [Microsoft Windows Time Service settings](https://learn.microsoft.com/en-us/windows-server/networking/windows-time-service/Windows-Time-Service-Tools-and-Settings)
-5. In a hosts-file editor running as administrator, add `127.0.0.1 smart-home.home.arpa` to `C:\Windows\System32\drivers\etc\hosts`. Start Caddy from the repository root. Allow it to install its local root CA, or import the root certificate shown in its startup log into the current user's trusted root store. [Caddy HTTPS and local trust](https://caddyserver.com/docs/automatic-https#local-https)
-
-```powershell
-caddy run --config Caddyfile.uart --adapter caddyfile --envfile .env
-```
-
-6. In a second PowerShell window at the repository root, start the bridge. Use the same camera port as above. Open `https://smart-home.home.arpa` and sign in as `operator` using the provisioned password. Confirm the preview works and the guest-pass form shows the hub clock is ready. Test entry decisions before reconnecting an actuator.
+1. On the hub's network, open `http://192.168.4.1`. If the hub joined your router, use the IP printed by the hub serial monitor at 115200 baud. Sign in as `operator` using the private dashboard password in `.env`.
+2. In the dashboard, click **Sync Browser Time** to set the hub clock. Repeat after a hub reboot if no trusted clock source is available.
+3. Run the bridge below. If you use the router, add `--hub http://YOUR_HUB_IP` with the actual private IPv4 address. The bridge opens its camera preview on the laptop, and the dashboard links to the laptop's local snapshot.
 
 ```powershell
 python .\tools\laptop_face_bridge.py --uart-port COM8 --resolution qvga
 ```
+
+4. Issue a one-entry guest pass. Verify the first presentation is accepted, the second is denied, and a fresh pass past its expiry is denied. Remove the phone from view between presentations. Enroll consented faces locally in the bridge and verify the liveness prompt before testing actuation.
+
+The dashboard uses HTTP inside the trusted network. Keep the hub off public networks and do not forward its HTTP port. The hub access point uses a generated WPA2-AES password. Router-side Wi-Fi protection depends on the router's configuration.

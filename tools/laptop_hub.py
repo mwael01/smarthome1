@@ -3,6 +3,7 @@
 import errno
 import hashlib
 import hmac
+import ipaddress
 import ssl
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -117,8 +118,15 @@ class SecureLaptopHubClient(LaptopHubClient):
     def __init__(self, base_url, key_hex, ca_file, preview_port):
         super().__init__("localhost", "127.0.0.1", preview_port)
         origin = urllib.parse.urlsplit(base_url)
-        if origin.scheme != "https" or not origin.hostname or origin.username or origin.password or origin.path not in ("", "/") or origin.query or origin.fragment:
-            raise ValueError("Use the configured HTTPS gateway origin.")
+        if origin.scheme not in ("http", "https") or not origin.hostname or origin.username or origin.password or origin.path not in ("", "/") or origin.query or origin.fragment:
+            raise ValueError("Use the hub origin without a path or embedded credentials.")
+        if origin.scheme == "http":
+            try:
+                address = ipaddress.IPv4Address(origin.hostname)
+            except ipaddress.AddressValueError:
+                raise ValueError("HTTP requires the hub's private IPv4 address.") from None
+            if not any(address in ipaddress.IPv4Network(network) for network in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")):
+                raise ValueError("HTTP requires the hub's private IPv4 address.")
         self.key = bytes.fromhex(key_hex)
         if len(self.key) != 32:
             raise ValueError("Configure the 32-byte UART bridge key.")
@@ -150,7 +158,9 @@ class SecureLaptopHubClient(LaptopHubClient):
         if event == "heartbeat" and not version:
             return
         payload = wire + ":" + (verdict["token"] if event == "guest" else "")
-        with self._opener.open(self.challenge_url, timeout=1) as response:
+        proof = hmac.new(self.key, b"uart-challenge-v1", hashlib.sha256).hexdigest()
+        challenge = urllib.request.Request(self.challenge_url, headers={"X-Gate-Bridge": proof})
+        with self._opener.open(challenge, timeout=1) as response:
             nonce = response.read(33).decode("ascii")
         if len(nonce) != 32 or any(ch not in "0123456789abcdef" for ch in nonce):
             raise OSError("Hub returned an invalid challenge")

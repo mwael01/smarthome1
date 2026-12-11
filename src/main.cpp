@@ -1,5 +1,7 @@
-#include "secure_ota.h"
 #include "gate_security.h"
+#if __has_include("local_gate_config.h")
+#include "local_gate_config.h"
+#endif
 #include <esp_sntp.h>
 // Smart Home Automation, Safety & Access System (ESP32 Main Hub)
 // Features:
@@ -11,11 +13,7 @@
 // 6- Single-servo pedestrian door control (GPIO26)
 // 7- High-decibel swept-frequency siren alarm (passive buzzer -> GPIO25 via LEDC)
 // 8- High-power Wi-Fi SoftAP ("SmartHome-Net" 192.168.4.1) + optional Home Wi-Fi STA uplink
-// 9- Wireless ESP-NOW receiver for 2x ESP32-CAM nodes:
-//    - Camera 1 (Face Recognition @ 192.168.4.101) -> triggers door servo or intruder siren
-//    - Camera 2 (Plate OCR @ 192.168.4.102)        -> triggers car gate servos or intruder siren
-// 10- Modern Responsive Web Admin Panel:
-//    - Live side-by-side video feeds from both cameras (direct or Hub proxy)
+// 9- Direct web dashboard and wired camera status:
 //    - Real-time gauge meters and status badges for all sensors
 //    - Interactive gate, door, and siren controls
 //    - Persistent settings in NVS (Preferences) for thresholds, timers, and Wi-Fi credentials
@@ -23,13 +21,11 @@
 
 #include <Arduino.h>
 #include <ESP32Servo.h>
-#include <HTTPClient.h>
 #include <Preferences.h>
 #include <WebServer.h>
 #include <WiFi.h>
 #include <SPI.h>
 #include <MFRC522.h>
-#include <esp_now.h>
 #include <esp_timer.h>
 #include <esp_wifi.h>
 #include <sys/time.h>
@@ -395,20 +391,6 @@ struct CamNodeTelemetry {
 CamNodeTelemetry faceCamState;
 CamNodeTelemetry plateCamState;
 
-// ESP-NOW Rx Queue
-struct IncomingCamPacket {
-  SmartHomeNet::CamEventPacket pkt;
-  uint8_t srcMac[6];
-};
-
-constexpr size_t RX_QUEUE_CAP = 8;
-portMUX_TYPE rxMux = portMUX_INITIALIZER_UNLOCKED;
-IncomingCamPacket rxQueue[RX_QUEUE_CAP];
-volatile size_t rxHead = 0;
-volatile size_t rxTail = 0;
-volatile uint32_t rxDropped = 0;
-bool espNowReady = false;
-
 WebServer server(80);
 
 // ---------------------------------------------------------------------------
@@ -481,48 +463,6 @@ void saveConfigToNvs() {
   prefs.putString("sta_ssid", g_cfg.staSsid);
   prefs.putString("sta_pass", g_cfg.staPass);
   prefs.end();
-}
-
-// ---------------------------------------------------------------------------
-// ESP-NOW Receive Callback (Core 2.0.x API)
-// ---------------------------------------------------------------------------
-void onEspNowRecv(const uint8_t *mac_addr, const uint8_t *data, int len) {
-  if (!data || len != static_cast<int>(sizeof(SmartHomeNet::CamEventPacket))) {
-    return;
-  }
-  SmartHomeNet::CamEventPacket pkt;
-  memcpy(&pkt, data, sizeof(pkt));
-  if (pkt.magic != SmartHomeNet::PACKET_MAGIC) {
-    return;
-  }
-  if (!mac_addr) return;
-
-  portENTER_CRITICAL(&rxMux);
-  size_t nextHead = (rxHead + 1) % RX_QUEUE_CAP;
-  if (nextHead == rxTail) {
-    rxDropped++;
-  } else {
-    rxQueue[rxHead].pkt = pkt;
-    if (mac_addr) {
-      memcpy(rxQueue[rxHead].srcMac, mac_addr, 6);
-    } else {
-      memset(rxQueue[rxHead].srcMac, 0, 6);
-    }
-    rxHead = nextHead;
-  }
-  portEXIT_CRITICAL(&rxMux);
-}
-
-bool popCamPacket(IncomingCamPacket &out) {
-  bool hasItem = false;
-  portENTER_CRITICAL(&rxMux);
-  if (rxTail != rxHead) {
-    out = rxQueue[rxTail];
-    rxTail = (rxTail + 1) % RX_QUEUE_CAP;
-    hasItem = true;
-  }
-  portEXIT_CRITICAL(&rxMux);
-  return hasItem;
 }
 
 // ---------------------------------------------------------------------------
@@ -830,8 +770,7 @@ const char *eventTypeName(uint8_t ev) {
 // ---------------------------------------------------------------------------
 // Camera Event Dispatcher
 // ---------------------------------------------------------------------------
-void handleCamEvent(const IncomingCamPacket &item, unsigned long now) {
-  const auto &pkt = item.pkt;
+void handleCamEvent(const SmartHomeNet::CamEventPacket &pkt, unsigned long now) {
   // The plate camera reports connectivity for bench diagnostics. RFID owns car-gate access.
   if (pkt.source == SmartHomeNet::CAM_SOURCE_PLATE) {
     plateCamState.seen = true;
@@ -924,11 +863,6 @@ void handleApiStatus() {
   strftime(timeOnly, sizeof(timeOnly), "%H:%M:%S", &ti);
   bool pirSchedActive = g_cfg.pirScheduleEnabled ? isPirScheduleActive() : true;
 
-  uint32_t droppedSnapshot = 0;
-  portENTER_CRITICAL(&rxMux);
-  droppedSnapshot = rxDropped;
-  portEXIT_CRITICAL(&rxMux);
-
   char uptimeBuf[16];
   formatUptime(now / 1000, uptimeBuf, sizeof(uptimeBuf));
 
@@ -971,7 +905,6 @@ void handleApiStatus() {
   json += "\"servo2\":" + String(currentServo2Angle) + ",";
   json += "\"doorOpen\":" + String(doorOpen ? "true" : "false") + ",";
   json += "\"door3\":" + String(currentDoor3Angle) + ",";
-  json += "\"rxDropped\":" + String(droppedSnapshot) + ",";
 
   // Wi-Fi Telemetry
   bool staConnected = (WiFi.status() == WL_CONNECTED);
@@ -1201,6 +1134,11 @@ void handleApiControl() {
 void handleApiTime() {
   if (server.hasArg("epoch")) {
     int64_t ep = atoll(server.arg("epoch").c_str());
+    if (ep < 1704067200 || ep > 2147483647) {
+      server.send(400, "text/plain", "Invalid clock timestamp.");
+      return;
+    }
+    GateSecurity::clockSynchronized(ep);
     if (server.hasArg("tz_offset")) {
       ep += server.arg("tz_offset").toInt();
     }
@@ -1428,16 +1366,10 @@ void handleRoot() {
     <!-- Camera 1: Face Recognition -->
     <div class="card">
       <div class="card-title">
-        <span>Camera 1: Face Recognition (HW-297)</span>
-        <span id="cam1Status" class="badge b-off">CONNECTING...</span>
+        <span>Wired Face Camera</span>
+        <span id="cam1Status" class="badge b-off">OFFLINE</span>
       </div>
-      <div class="cam-box">
-        <img id="cam1Img" class="cam-img" alt="Camera 1 Face Recognition Stream">
-        <div class="cam-overlay">
-          <span id="cam1Tag" class="badge b-off">NO FACE</span>
-          <span id="cam1Fps" style="background:rgba(0,0,0,0.6);padding:2px 6px;border-radius:4px;font-size:.72rem">-- ms</span>
-        </div>
-      </div>
+      <div class="cam-overlay"><span id="cam1Tag" class="badge b-off">NO FACE</span></div>
       <div class="cam-meta">
         <div class="row"><span class="k">Identified Person</span><span id="cam1Who" class="v">---</span></div>
         <div class="row"><span class="k">Link / Last Seen</span><span id="cam1Link" class="v">---</span></div>
@@ -1445,7 +1377,7 @@ void handleRoot() {
       <div class="cam-actions">
         <button onclick="triggerAction('door_open')">🔓 Unlock Door (Servo 3)</button>
         <button class="secondary" onclick="triggerAction('door_close')">🔒 Lock Door</button>
-        <a id="cam1LinkBtn" class="btn secondary" href="/api/cam/1/preview.jpg" target="_blank" rel="noopener">Open Camera Snapshot ↗</a>
+        <a id="cam1LinkBtn" class="btn secondary" href="http://127.0.0.1:8080/preview.jpg" target="_blank" rel="noopener">Open Local Camera Snapshot ↗</a>
       </div>
     </div>
 
@@ -1652,7 +1584,6 @@ void handleRoot() {
       <div class="row"><span class="k">System Clock</span><span id="sysClockText" class="v">12:00:00 PM</span></div>
       <div class="row"><span class="k">System Uptime</span><span id="sysUptime" class="v">00:00:00</span></div>
       <div class="row"><span class="k">Free Heap Memory</span><span id="sysHeap" class="v">-- KB</span></div>
-      <div class="row"><span class="k">ESP-NOW Dropped</span><span id="rxDropped" class="v">0</span></div>
     </div>
   </div>
 
@@ -1790,26 +1721,6 @@ function dashboardFetch(url, options = {}) {
   const request = {...options};
   if (request.method === 'POST') request.headers = {'X-Gate-Action': 'dashboard'};
   return fetch(url, request);
-}
-
-function pollSnapshot(camId, imgId, badgeId, perfId){
-  if (cam1MjpegActive) return;
-  const img = document.getElementById(imgId);
-  const next = new Image();
-  const t0 = performance.now();
-  next.onload = ()=>{
-    img.src = next.src;
-    document.getElementById(badgeId).textContent = "LIVE (SNAPSHOT)";
-    document.getElementById(badgeId).className = "badge b-ok";
-    document.getElementById(perfId).textContent = Math.round(performance.now() - t0) + " ms";
-    setTimeout(()=>pollSnapshot(camId, imgId, badgeId, perfId), 350);
-  };
-  next.onerror = ()=>{
-    document.getElementById(badgeId).textContent = "OFFLINE";
-    document.getElementById(badgeId).className = "badge b-bad";
-    setTimeout(()=>pollSnapshot(camId, imgId, badgeId, perfId), 1600);
-  };
-  next.src = "/api/cam/" + camId + "/preview.jpg?t=" + Date.now();
 }
 
 async function refreshStatus(){
@@ -2017,13 +1928,13 @@ async function refreshStatus(){
     document.getElementById('staStatus').textContent = d.wifi.staConnected ? (d.wifi.staSsid + " (" + d.wifi.staIp + ", " + d.wifi.staRssi + " dBm)") : (d.wifi.staSsid ? "Connecting..." : "Disabled");
     document.getElementById('sysUptime').textContent = d.uptimeStr;
     document.getElementById('sysHeap').textContent = Math.round(d.freeHeap/1024) + " KB";
-    document.getElementById('rxDropped').textContent = d.rxDropped;
 
     // Camera 1 (Face Cam) Telemetry
     const c1Tag = document.getElementById('cam1Tag');
     c1Tag.textContent = d.faceCam.event;
     c1Tag.className = "badge " + (d.faceCam.event==='RECOGNIZED'?'b-ok':(d.faceCam.event==='UNKNOWN'?'b-bad':'b-off'));
     document.getElementById('cam1Who').textContent = d.faceCam.label + " (" + d.faceCam.conf + "%)";
+    document.getElementById('cam1Status').textContent = d.faceCam.online ? 'ONLINE' : 'OFFLINE';
     document.getElementById('cam1Link').textContent = d.faceCam.online ? ("Online (" + d.faceCam.ageSec + "s ago)") : "Offline";
 
     // RFID Car Gate Telemetry (Replaces plateCam)
@@ -2111,7 +2022,9 @@ async function saveSettings(){
 async function syncBrowserTime(){
   const now = new Date();
   const epoch = Math.floor(now.getTime() / 1000);
-  await dashboardFetch('/api/time?epoch=' + epoch, {method:'POST'});
+  const response = await dashboardFetch('/api/time?epoch=' + epoch, {method:'POST'});
+  if (!response.ok) return alert('Could not set hub time.');
+  await refreshGuestPasses();
   alert('System clock synchronized with browser: ' + now.toLocaleTimeString());
   refreshStatus();
 }
@@ -2218,7 +2131,7 @@ guest('clearLockdown').onclick = async () => {
 refreshGuestPasses().catch(error => { guest('guestMessage').textContent = error.message; });
 
 // Start preview and status polling
-pollSnapshot(1, 'cam1Img', 'cam1Status', 'cam1Fps');
+
 refreshStatus();
 setInterval(refreshStatus, 1000);
 </script>
@@ -2230,22 +2143,21 @@ setInterval(refreshStatus, 1000);
 }
 
 // ---------------------------------------------------------------------------
-// Wi-Fi & ESP-NOW Initialization
+// Wi-Fi initialization
 // ---------------------------------------------------------------------------
 void onWiFiEvent(WiFiEvent_t event, WiFiEventInfo_t info) {
   if (event == ARDUINO_EVENT_WIFI_AP_STACONNECTED) {
-    GateSecurity::recordStationEvent(info.wifi_ap_staconnected.mac, true);
     char msg[64];
     snprintf(msg, sizeof(msg), "Device connected to Hub SoftAP (%d active)", WiFi.softAPgetStationNum() + 1);
     addEventLog("info", msg);
   } else if (event == ARDUINO_EVENT_WIFI_AP_STADISCONNECTED) {
-    GateSecurity::recordStationEvent(info.wifi_ap_stadisconnected.mac, false);
     char msg[64];
     snprintf(msg, sizeof(msg), "Device disconnected from Hub SoftAP (%d active)", WiFi.softAPgetStationNum());
     addEventLog("info", msg);
   } else if (event == ARDUINO_EVENT_WIFI_STA_GOT_IP) {
     char msg[64];
     snprintf(msg, sizeof(msg), "Home Wi-Fi connected! Assigned IP: %s", WiFi.localIP().toString().c_str());
+    Serial.println(msg);
     addEventLog("success", msg);
   } else if (event == ARDUINO_EVENT_WIFI_STA_DISCONNECTED) {
     static unsigned long lastStaDiscMs = 0;
@@ -2256,10 +2168,24 @@ void onWiFiEvent(WiFiEvent_t event, WiFiEventInfo_t info) {
   }
 }
 
+bool configureAccessPointSecurity() {
+  wifi_config_t config = {};
+  if (esp_wifi_get_config(WIFI_IF_AP, &config) != ESP_OK) return false;
+  config.ap.authmode = WIFI_AUTH_WPA2_PSK;
+  config.ap.pairwise_cipher = WIFI_CIPHER_TYPE_CCMP;
+  return esp_wifi_set_config(WIFI_IF_AP, &config) == ESP_OK;
+}
+
 void initHubWiFi() {
   WiFi.persistent(false);
   WiFi.onEvent(onWiFiEvent);
 
+#ifdef LOCAL_GATE_CONFIG
+  if (*LocalGateConfig::homeSsid) {
+    strlcpy(g_cfg.staSsid, LocalGateConfig::homeSsid, sizeof(g_cfg.staSsid));
+    strlcpy(g_cfg.staPass, LocalGateConfig::homePassword, sizeof(g_cfg.staPass));
+  }
+#endif
   const bool hasSta = strlen(g_cfg.staSsid) > 0;
   const String password = GateSecurity::wifiPassword();
   const bool hasDeviceNetwork = password.length() >= 16 && password.length() <= 63;
@@ -2277,7 +2203,7 @@ void initHubWiFi() {
     IPAddress subnet(SmartHomeNet::SUBNET_MASK[0], SmartHomeNet::SUBNET_MASK[1],
                      SmartHomeNet::SUBNET_MASK[2], SmartHomeNet::SUBNET_MASK[3]);
     if (!WiFi.softAPConfig(apIp, apIp, subnet) ||
-        !WiFi.softAP(SmartHomeNet::AP_SSID, password.c_str(), SmartHomeNet::WIFI_CHANNEL, 0, 8)) {
+        !WiFi.softAP(SmartHomeNet::AP_SSID, password.c_str(), SmartHomeNet::WIFI_CHANNEL, 0, 8) || !configureAccessPointSecurity()) {
       WiFi.softAPdisconnect(true);
       Serial.println("Could not start the provisioned hub network.");
     }
@@ -2358,29 +2284,9 @@ void setup() {
     configTime(0, 0, GateSecurity::ntpServer());
   }
 
-  // ESP-NOW
-  if (!GateSecurity::wiredCameraEnabled() && esp_now_init() == ESP_OK && GateSecurity::initCameraRadio()) {
-    esp_now_register_recv_cb(onEspNowRecv);
-    espNowReady = true;
-  } else {
-    Serial.println("ERROR: esp_now_init failed on Hub!");
-  }
-
-  // Dashboard routes are reachable only through the authenticated HTTPS ingress.
   GateSecurity::bindDashboard(server);
   GateSecurity::bindWiredCamera([](const SmartHomeNet::CamEventPacket &packet) {
-    IncomingCamPacket event = {};
-    event.pkt = packet;
-    handleCamEvent(event, millis());
-  });
-  server.on("/api/security/ota", [] {
-    if (!GateSecurity::dashboardAuthorized(server, true)) return;
-    if (server.method() != HTTP_GET && (server.method() != HTTP_POST ||
-        gateOpen || doorOpen || lastAlarmActive)) {
-      server.send(409, "text/plain", "Wait until the gates and alarms are idle.");
-      return;
-    }
-    SecureOta::handle(server, "smarthome_hub");
+    handleCamEvent(packet, millis());
   });
   server.on("/", HTTP_GET, [] { if (GateSecurity::dashboardAuthorized(server, false)) handleRoot(); });
   server.on("/api/status", HTTP_GET, [] { if (GateSecurity::dashboardAuthorized(server, false)) handleApiStatus(); });
@@ -2423,21 +2329,12 @@ void sampleSmokeSensor(unsigned long now) {
 void loop() {
   unsigned long now = millis();
 
-  // 1. Process incoming ESP-NOW camera events
-  IncomingCamPacket item;
-  while (popCamPacket(item)) {
-    if (GateSecurity::authenticateCamera(item.pkt, item.srcMac)) {
-      handleCamEvent(item, millis());
-      GateSecurity::acknowledgeCamera(item.pkt);
-    }
-  }
   if (GateSecurity::poll(now)) {
     camAlarmUntilMs = now + g_cfg.camAlarmMs;
     startSiren(now);
     addEventLog("danger", "Hub enclosure opened. Automated entry locked.");
   }
 
-  if (const char *networkAlert = GateSecurity::takeNetworkAlert()) addEventLog("warning", networkAlert);
 
   // 2. Service WebServer requests
   server.handleClient();

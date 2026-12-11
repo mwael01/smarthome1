@@ -42,11 +42,15 @@ class WiredSecurityTests(unittest.TestCase):
             bridge.return_value.run.assert_called_once_with()
 
     def test_guest_proof_is_bound_to_hub_challenge_and_token(self):
+        self.hub = SecureLaptopHubClient('http://192.168.4.1', self.key.hex(), None, 8080)
+        self.hub._opener = Mock()
         nonce = '42' * 16
         self.hub._opener.open.side_effect = [io.BytesIO(nonce.encode()), io.BytesIO()]
         self.hub._post('guest', 1, {'token': self.token})
         challenge, event = self.hub._opener.open.call_args_list
-        self.assertTrue(challenge.args[0].endswith('/api/uart/challenge'))
+        self.assertTrue(challenge.args[0].full_url.endswith('/api/uart/challenge'))
+        expected_proof = hmac.new(self.key, b'uart-challenge-v1', hashlib.sha256).hexdigest()
+        self.assertEqual(challenge.args[0].get_header('X-gate-bridge'), expected_proof)
         wire = f'Q:{self.token}'
         tag = hmac.new(self.key, f'{nonce}:{wire}'.encode(), hashlib.sha256).hexdigest()
         self.assertEqual(event.args[0].data, f'{tag}:{wire}'.encode())
